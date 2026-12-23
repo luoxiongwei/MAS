@@ -1,6 +1,7 @@
 import json
 
 import httpx
+from claims_workflow.tools.context_views import measured
 from pydantic import Field, ValidationError
 
 from claims_workflow.prompts.frontend import INSTRUCTIONS
@@ -113,12 +114,12 @@ class DeepSeekFrontendPolicy:
         try:
             response = self.client.post(
                 ENDPOINT, headers={"Authorization": f"Bearer {self._api_key}"},
-                json={
+                json=measured({
                     "model": MODEL, "thinking": {"type": "disabled"},
                     "max_tokens": min(2100, remaining_tokens), "tools": functions, "tool_choice": "required",
                     "messages": [{"role": "system", "content": INSTRUCTIONS},
                                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-                },
+                }),
                 timeout=min(25.0, remaining_seconds), follow_redirects=False,
             )
         except httpx.RequestError as error:

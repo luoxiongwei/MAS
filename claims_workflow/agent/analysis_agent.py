@@ -114,8 +114,11 @@ class AnalysisAgent:
         evidence, gaps = collect_evidence(task, context, issue_catalog=catalog, case_guide=case_guide)
         issues = dict(progress.issues)
         stale = set(progress.stale_issues)
-        stale.update(key for key, issue in issues.items() if any(
-            citation.ref not in evidence for citation in issue_citations(issue)))
+        for key, issue in issues.items():
+            try:
+                validate_issue(issue, evidence)
+            except ToolFailure:
+                stale.add(key)
         observations = list(progress.observations)
         # Never replay obsolete material from a prior retrieval or issue revision.
         for index, item in enumerate(observations):
@@ -124,7 +127,8 @@ class AnalysisAgent:
                 observations[index] = {"tool": item["tool"], "previously_read": value.get("issue_id")}
             if item["tool"] in {"read_evidence", "read_evidence_batch"} and value:
                 pages = value.get("items", [value])
-                if any(page.get("ref") not in evidence for page in pages):
+                if any(page.get("ref") not in evidence or
+                       page.get("text", "") not in evidence[page["ref"]].text for page in pages):
                     observations[index] = {"tool": item["tool"], "error": "材料版本已更新，请重新读取。"}
         if task.report_recheck and task.report_recheck.issue_id in issues and progress.steps < self.max_steps:
             stale.add(task.report_recheck.issue_id)
@@ -276,7 +280,13 @@ class AnalysisAgent:
                             raise ToolFailure("invalid_paths", str(error)) from error
                     return finish(tuple(result["gaps"]), assessment)
             except ToolFailure as error:
-                observations.append({"tool": action.name, "error": error.code, "message": str(error)})
+                failure = {"tool": action.name, "error": error.code, "message": str(error)}
+                if enabled("repair"):
+                    from hashlib import sha256
+                    failure["arguments_digest"] = sha256(json.dumps(action.arguments, sort_keys=True).encode()).hexdigest()
+                    if observations[-2:] == [failure, failure]:
+                        return finish((f"{action.name} 连续三次以相同参数失败，保留已核验争点。",))
+                observations.append(failure)
                 continue
             observations.append({"tool": action.name, "result": result})
             if action.name == "ask_user":

@@ -1,5 +1,6 @@
 """Compare recorded message sizes locally without transmitting claim data."""
 import json
+import os
 from pathlib import Path
 from claims_workflow.tools.context_views import analysis_view, attempt_view, measure, report_view
 
@@ -29,5 +30,6 @@ def replay(folder):
 
 if __name__ == "__main__":
     import sys
+    os.environ.setdefault("MAS_CONTEXT", "contract,cases,analysis,report,repair")
     print("role turns before after peak_before peak_after original_tool_chars")
     replay(Path(sys.argv[1]))

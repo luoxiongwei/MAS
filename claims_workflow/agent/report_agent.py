@@ -1,5 +1,5 @@
 import json
-from claims_workflow.tools.context_views import report_view
+from claims_workflow.tools.context_views import enabled, report_view
 import re
 from shutil import copyfile
 from collections.abc import Callable
@@ -106,6 +106,45 @@ def checked_finish(arguments, report, delivery):
                                      ids=(item.item_id,), conditional=True) for item in remaining.values())
     finish = FinishReport.model_validate_json(json.dumps(raw))
     return finish.model_copy(update={"paragraphs": tuple(paragraphs.values()), "sections": tuple(sections)}), warnings
+
+
+def repair_locations(policy, arguments, report, delivery, decision, warnings):
+    """One narrow retry. Keep all accepted sections and locators frozen."""
+    rows = arguments.get("paragraphs", [])
+    if not isinstance(rows, list):
+        return decision, warnings
+    accepted = {(p.right_id, p.ref) for p in decision.paragraphs}
+    quotes = {(r.right_id, c.ref): c.quote for r in delivery.litigation_rights for c in r.basis
+              if report.sources[c.ref].kind == "clause"}
+    missing = {}
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            continue
+        key = (row.get("right_id"), row.get("ref"))
+        if not all(isinstance(k, str) for k in key) or key in accepted or key not in quotes:
+            continue
+        if numbered_parts(quotes[key]):
+            missing[key] = index
+    if not missing:
+        return decision, warnings
+    repair = [{"right_id": rid, "ref": ref, "quote": quotes[rid, ref]}
+              for rid, ref in missing]
+    try:
+        call = policy(tools={"finish_report": {
+            "description": "只修正列出的引文定位。提交 paragraphs 和 reason，省略 sections。",
+            "parameters": FinishReport.model_json_schema()}},
+            inputs={"repair": repair, "errors": warnings})
+        if call.name != "finish_report" or call.arguments.get("sections"):
+            return decision, warnings
+        patch, errors = checked_finish(call.arguments, report, delivery)
+        keys = {(p.right_id, p.ref) for p in patch.paragraphs}
+        if errors or not keys or not keys <= missing.keys():
+            return decision, warnings
+    except (AnalysisPolicyError, ValueError, TypeError):
+        return decision, warnings
+    prefixes = tuple(f"第 {missing[k]} 个引文分项" for k in keys)
+    return (decision.model_copy(update={"paragraphs": decision.paragraphs + patch.paragraphs}),
+            [w for w in warnings if not w.startswith(prefixes)])
 
 
 class ReviseActions(ActionPlan):
@@ -236,6 +275,12 @@ class ReportGenerator:
                     raise ValueError("unsupported report action")
                 if call.name == "finish_report":
                     decision, warnings = checked_finish(call.arguments, report, delivery)
+                    if warnings and enabled("repair"):
+                        before = warnings
+                        decision, warnings = repair_locations(self.review_policy, call.arguments, report,
+                                                              delivery, decision, warnings)
+                        if before != warnings:
+                            decisions.append({"action": "repair_locations", "resolved": len(before) - len(warnings)})
                     if warnings:
                         decisions.append({"action": "partial_repair", "warnings": warnings})
                         delivery = delivery.model_copy(update={

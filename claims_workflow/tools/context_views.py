@@ -1,11 +1,12 @@
 """Model-facing projections. Never mutate checkpoints, evidence or delivery objects."""
 import json
 import os
+import logging
 
 
 def enabled(stage):
     # Independent switches for controlled comparisons and rollback.
-    stages = os.getenv("MAS_CONTEXT", "contract,cases,analysis,report").split(",")
+    stages = os.getenv("MAS_CONTEXT", "").split(",")
     return stage in stages
 
 
@@ -52,7 +53,8 @@ def analysis_view(payload):
             history.append({"tool": item["tool"], "previously_read": result["issue_id"]})
         else:
             history.append(item)
-    return {**payload, "submitted_issues": views, "observations": history + obs[-2:],
+    return {**payload, "submitted_issues": views, "observations": [{k: v for k, v in row.items() if k != "arguments_digest"}
+                                                       for row in history + obs[-2:]],
             "context_note": "已提交争点为摘要。按需用 read_issue_analysis 展开，旧阅读记录不可作为当前引文，请核对最新证据。全案完成前核对关联争点和相反证据。"}
 
 
@@ -68,3 +70,11 @@ def measure(request):
     return {"messages_chars": sum(len(m["content"]) for m in request["messages"]),
             "tools_chars": len(json.dumps(request.get("tools", []), ensure_ascii=False))}
 
+
+def measured(request):
+    """Expose sizes only. Do not log user data, tool arguments or credentials."""
+    log = logging.getLogger("claims_workflow.context")
+    if log.isEnabledFor(logging.INFO):
+        names = [t["function"]["name"] for t in request.get("tools", [])]
+        log.info("model_input %s", {**measure(request), "available_tools": names})
+    return request

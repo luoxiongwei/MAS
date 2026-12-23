@@ -1,6 +1,7 @@
 import json
 
 import httpx
+from claims_workflow.tools.context_views import measured
 
 from claims_workflow.prompts.analysis import INSTRUCTIONS
 from claims_workflow.agent.analysis_agent import AnalysisPolicyError
@@ -27,7 +28,7 @@ class DeepSeekAnalysisPolicy:
             try:
                 response = self.client.post(
                     ENDPOINT, headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={"model": self.model, "thinking": {"type": "disabled"}, "max_tokens": self.max_tokens, **request},
+                    json=measured({"model": self.model, "thinking": {"type": "disabled"}, "max_tokens": self.max_tokens, **request}),
                     timeout=40, follow_redirects=False,
                 )
                 response.raise_for_status()
