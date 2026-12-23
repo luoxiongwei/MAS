@@ -1,0 +1,5 @@
+-r requirements.txt
+docling>=2.156,<3
+rapidocr>=3,<5
+pypdfium2>=4,<6
+qdrant-client[fastembed]>=1.14,<2
