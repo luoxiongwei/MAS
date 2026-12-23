@@ -1,6 +1,6 @@
 # 工程索赔系统 · Agent Loop 与渐进式披露实施计划
 
-状态为待实施。当前只做第 0 阶段的准备。每个阶段验收后更新本文件，记录测试任务号、通过与失败用例、对照数据和下一步。未通过时留在当前阶段，先修复再推进。
+状态为已实现可选优化并完成首轮离线回放，待独立新任务验证。每个阶段验收后更新本文件，记录测试任务号、通过与失败用例、对照数据和下一步。未通过时留在当前阶段，先修复再推进。
 
 ## 决策与边界
 
@@ -37,3 +37,38 @@
 | 上下文重复、长任务遗漏 | Anthropic · Effective context engineering for AI agents |
 | 工具误选、参数错误、返回冗余 | Anthropic · Writing effective tools for agents — with agents |
 | 循环看似完成但交付不合格 | Anthropic · Demystifying evals for AI agents |
+
+## 首轮实现及验收记录
+
+Git 基线 23af914，原 90 项测试通过。历史样本 75895b7f 早于附件过滤与三个 P0 修复，以下数据是同一历史输入经过投影的体积对照。未重新决策，不代表新版本的自主运行质量或计费。原始请求仅保存在本机。
+
+| 角色 | 轮数 | 原消息字符 | 投影后 | 原峰值 | 新峰值 |
+|---|---:|---:|---:|---:|---:|
+| 前台 | 6 | 11320 | 11320 | 2439 | 2439 |
+| 合同 | 16 | 587691 | 210592 | 58386 | 14139 |
+| 案例 | 9 | 188421 | 122914 | 32891 | 16584 |
+| 分析 | 19 | 1196725 | 690579 | 96067 | 47186 |
+| 生成 | 3 | 235467 | 120934 | 87160 | 47197 |
+| 合计 | 53 | 2219624 | 1156339 | 96067 | 47186 |
+
+历史回放按已合并候选处理。实跑遇到非合并结果会保留原始分支。原始工具定义单独统计，新增工具与重试请求的成本不在此表中。离线回放旧审稿请求保留 9 组和 4 个定位，注入第 999 项并用原始有效参数模拟一次模型纠错，也保留 9 组和 4 个定位。
+
+### 实际变化与边界
+
+- 检索只压缩旧的已合并快照，当前候选完整。分析保留争点判断理由、反方观点和依据标识，可通过 read_issue_analysis 读取有效争点全文。保留最近两条完整观察。恢复时重验引用与原文。
+- 行动计划保留分析内容并移除重复引文。审稿使用争点摘要和完整草稿。定位修复仅允许一次额外模型调用，失败保留原有效成果与警告。连续三次同参数同错误结束分析且记录缺口。
+- 节点开关通过进程环境变量 MAS_CONTEXT 控制。A 使用 off，B 使用 contract,cases，C 使用 contract,cases,analysis,report，D 使用 contract,cases,analysis,report,repair。常规运行默认保持原输入模式，证据重验始终生效。切换后使用新任务。日志记录器 claims_workflow.context 的 INFO 级别可查看请求体积和工具名称。
+- 仍待验证或实现的部分包括新任务全链基线、独立事由重复对照、语义关联争点的自动失效、Token 软预算、按章节主动读取及全程轨迹指标。当前不以历史回放作为默认启用依据。
+
+### 本机复现
+
+在 E 盘项目根目录使用 PowerShell，先跑默认配置，再开启实验配置。最后一条命令要求本机已有历史请求文件。
+
+```powershell
+$env:MAS_CONTEXT = 'off'
+.venv/Scripts/python.exe -B -m unittest discover -s test
+$env:MAS_CONTEXT = 'contract,cases,analysis,report,repair'
+.venv/Scripts/python.exe -B -m unittest discover -s test
+.venv/Scripts/python.exe -B -m claims_workflow.workflow.context_replay .intake-data/mas5-1215-new
+Remove-Item Env:MAS_CONTEXT
+```
