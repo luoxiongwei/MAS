@@ -1,4 +1,5 @@
 import json
+from claims_workflow.tools.context_views import analysis_view, enabled
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +68,10 @@ class EvidenceBatch(Contract):
     items: tuple[EvidencePage, ...]
 
 
+class ReadIssue(Contract):
+    issue_id: Text
+
+
 class CompleteAnalysis(Contract):
     assessment: Assessment | None = None
     gaps: tuple[str, ...] = ()
@@ -112,6 +117,15 @@ class AnalysisAgent:
         stale.update(key for key, issue in issues.items() if any(
             citation.ref not in evidence for citation in issue_citations(issue)))
         observations = list(progress.observations)
+        # Never replay obsolete material from a prior retrieval or issue revision.
+        for index, item in enumerate(observations):
+            value = item.get("result", {})
+            if item["tool"] == "read_issue_analysis" and value:
+                observations[index] = {"tool": item["tool"], "previously_read": value.get("issue_id")}
+            if item["tool"] in {"read_evidence", "read_evidence_batch"} and value:
+                pages = value.get("items", [value])
+                if any(page.get("ref") not in evidence for page in pages):
+                    observations[index] = {"tool": item["tool"], "error": "材料版本已更新，请重新读取。"}
         if task.report_recheck and task.report_recheck.issue_id in issues and progress.steps < self.max_steps:
             stale.add(task.report_recheck.issue_id)
             observations.append({"tool": "report_recheck", "result": task.report_recheck.model_dump(mode="json")})
@@ -204,7 +218,13 @@ class AnalysisAgent:
             stale.add(request.issue_id)
             return request.model_dump(mode="json")
 
+        def read_issue(_context, args):
+            if args.issue_id not in issues or args.issue_id in stale:
+                raise ToolFailure("invalid_issue", "请读取当前已提交且未失效的争点。")
+            return issues[args.issue_id].model_dump(mode="json")
+
         registry = ToolRegistry({
+            "read_issue_analysis": Tool("展开已提交的关联争点全文。", ReadIssue, read_issue, IssueAnalysis),
             "list_evidence": Tool("按来源、标题和争点查看材料目录及摘录。", ListEvidence, list_evidence, EvidenceList),
             "read_evidence_batch": Tool("批量读取同一判断需要的材料首页，最多六个引用。", BatchRead, read_batch, EvidenceBatch),
             "read_evidence": Tool("按引用分页读取材料及定位信息。", ReadEvidence, read_evidence, EvidencePage),
@@ -215,6 +235,8 @@ class AnalysisAgent:
                                       lambda _, args: args.model_dump(mode="json"), CompleteAnalysis),
         })
         tools = registry.schemas()
+        if not enabled("analysis"):
+            tools.pop("read_issue_analysis")
         inputs = {
             "statement": claim.statement,
             "claimant_role": claim.claimant_role,
@@ -238,7 +260,7 @@ class AnalysisAgent:
                        "stale_issues": sorted(stale), "observations": observations[-12:],
                        "remaining_steps": self.max_steps - steps}
             try:
-                action: ToolCall = self.policy(tools=tools, inputs=payload)
+                action: ToolCall = self.policy(tools=tools, inputs=analysis_view(payload))
             except AnalysisPolicyError as error:
                 return finish((str(error),))
             try:

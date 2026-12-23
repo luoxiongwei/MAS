@@ -1,4 +1,5 @@
 import json
+from claims_workflow.tools.context_views import attempt_view
 import unicodedata
 from typing import Literal
 from uuid import UUID
@@ -262,7 +263,7 @@ class AdaptiveRetrievalAgent:
                 choice = self.policy(tools=available, inputs={"statement": task.claim.statement,
                                                                "replies": [r.answer.text for r in task.replies],
                                                                "case_directory": directory,
-                                                               "attempts": steps, "observations": observations,
+                                                               "attempts": attempt_view(steps, "cases", True), "observations": observations,
                                                                "remaining_searches": searches_left})
                 if choice.name not in available:
                     raise ValueError("unsupported case action")
@@ -398,7 +399,7 @@ class AdaptiveRetrievalAgent:
                     READ_RESULT.validate_json(json.dumps(row))
                 decision = self.policy(tools=tools, inputs={"statement": task.claim.statement,
                                                             "replies": [r.answer.text for r in task.replies],
-                                                            "attempts": steps, "observations": observations,
+                                                            "attempts": attempt_view(steps, "contract", replaceable), "observations": observations,
                                                             "remaining_searches": searches_left if remaining or replaceable else 0,
                                                             "remaining_new_clauses": remaining})
                 if decision.name not in tools:

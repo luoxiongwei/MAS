@@ -133,7 +133,10 @@ class ClauseRetrieverTests(unittest.TestCase):
         for decision in ("supporting", "exclude"):
             def policy(*, tools, inputs):
                 self.assertEqual(inputs["statement"], task.claim.statement)
-                row = inputs["attempts"][0]["result"]["coverage"][0]
+                if len(inputs["attempts"]) > 1:
+                    self.assertIn("result", inputs["attempts"][-1])
+                    return ToolCall(name="finish_search", arguments=dict(reason="已核对", covered_issues=[], remaining_gaps=[]))
+                row = inputs["attempts"][-1]["result"]["coverage"][0]
                 cid = row["candidates"][0]["clause_id"]
                 if not inputs["observations"]:
                     return ToolCall(name="read_clause", arguments={"clause_id": cid})

@@ -1,4 +1,5 @@
 import json
+from claims_workflow.tools.context_views import report_view
 import re
 from shutil import copyfile
 from collections.abc import Callable
@@ -225,7 +226,7 @@ class ReportGenerator:
                      and (name != "request_analysis_recheck" or task.allow_recheck)}
             try:
                 call = self.review_policy(tools=tools, inputs={
-                    **action_input(report.issues, report.sources, task.analysis_task),
+                    **report_view(action_input(report.issues, report.sources, task.analysis_task), review=True),
                     "statement": task.analysis_task.search.claim.statement,
                     "assessment": report.assessment.model_dump(mode="json") if report.assessment else None,
                     "draft": delivery.model_dump(mode="json"),
@@ -333,7 +334,7 @@ class ReportGenerator:
             try:
                 inputs = action_input(issues, sources, task.analysis_task)
                 inputs["assessment"] = assessment.model_dump(mode="json") if assessment else None
-                plan = self.action_policy(inputs)
+                plan = self.action_policy(report_view(inputs))
                 actions = merge_actions(actions, plan)
             except (AnalysisPolicyError, ValueError):
                 gaps.append("行动计划模型未返回可核验结果，已采用逐争点证据收集任务。")
