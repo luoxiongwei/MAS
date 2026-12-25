@@ -104,6 +104,7 @@ class ClauseRecall:
     hits: list[list[str]]
     gaps: list[str]
     keyword_only_ids: set[str]
+    ranks: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -124,11 +125,17 @@ def apply_reviews(deliveries, reviews):
             decision = reviews.get((issue.issue, candidate.clause.clause_id))
             if decision == "exclude":
                 continue
-            if decision == "supporting":
+            if decision == "direct":
+                hit = candidate.hit.model_copy(update={"relevance": "direct"})
+                candidate = DeliveryCandidate(candidate.clause, hit, candidate.evidence_queries)
+            if decision in ("supporting", "adverse"):
                 hit = candidate.hit.model_copy(update={"relevance": "supporting"})
                 candidate = DeliveryCandidate(candidate.clause, hit, ())
             kept.append(candidate)
-        revised.append((issue, sorted(kept, key=lambda row: not row.evidence_queries)))
+        def priority(row):
+            decision = reviews.get((issue.issue, row.clause.clause_id))
+            return (decision != "direct", row.hit.relevance != "direct", decision != "adverse")
+        revised.append((issue, sorted(kept, key=priority)))
     return revised
 
 
@@ -164,7 +171,7 @@ def combine_candidates(rounds):
             for issue, pool in grouped.values()]
 
 
-def select_delivery(issues, prior_refs):
+def select_delivery(issues, prior_refs, reviews=None):
     selected = [{} for _ in issues]
     used = set(prior_refs)
 
@@ -182,6 +189,13 @@ def select_delivery(issues, prior_refs):
             retain(index, candidate)
             if selected[index]:
                 break
+
+    # Verified issue-level decisions do not imply a match for every original keyword.
+    if reviews:
+        for index, (issue, candidates) in enumerate(issues):
+            for item in candidates:
+                if reviews.get((issue.issue, item.clause.clause_id)) in ("direct", "adverse"):
+                    retain(index, item)
 
     # Reserve a direct hit for each independent query before filling spare slots.
     for batch in zip_longest(*(tuple(dict.fromkeys(issue.queries)) for issue, _ in issues)):
@@ -232,6 +246,7 @@ class LocalHybridSearch:
         from onnxruntime.capi.onnxruntime_pybind11_state import Fail as OnnxFailure, RuntimeException as OnnxRuntimeError
         from qdrant_client import QdrantClient
 
+        ranks = {}
         sources = []
         gaps = []
         if not manifest.get("empty_project"):
@@ -284,10 +299,13 @@ class LocalHybridSearch:
 
                 if dense_rows is None and keyword_rows is not None:
                     keyword_only_ids.update(child for row in keyword_rows for child in row)
-                for result, dense, keyword in zip(results, dense_rows or [[] for _ in queries],
+                for query, result, dense, keyword in zip(queries, results, dense_rows or [[] for _ in queries],
                                                   keyword_rows or [[] for _ in queries], strict=True):
+                    for channel, ids in (("dense", dense), ("bm25", keyword)):
+                        for position, cid in enumerate(ids, 1):
+                            ranks.setdefault(query, {}).setdefault(cid, {})[channel] = position
                     result.append(merge_rankings((dense, keyword))[:SOURCE_RECALL_LIMIT])
-            return ClauseRecall([merge_rankings(rankings) for rankings in results], gaps, keyword_only_ids)
+            return ClauseRecall([merge_rankings(rankings) for rankings in results], gaps, keyword_only_ids, ranks)
 
 
 class ClauseRetrievalAgent:
@@ -328,12 +346,14 @@ class ClauseRetrievalAgent:
         gaps = [*missing_facts, *repository.gaps]
         if not repository.parents:
             return SearchResult(status="unavailable", gaps=tuple(gaps or ["没有可检索的合同条款。"]))
+        audit_ranks = {}
         keyword_only_ids = set()
         queries = list(dict.fromkeys(query for _, group in issues for query in group))
         try:
             matches = self.hybrid_search(task, repository.manifest, queries) if queries else []
             if isinstance(matches, ClauseRecall):
                 gaps.extend(note for note in matches.gaps if note not in gaps)
+                audit_ranks = matches.ranks or {}
                 keyword_only_ids = matches.keyword_only_ids
                 matches = matches.hits
             if len(matches) != len(queries):
@@ -361,6 +381,10 @@ class ClauseRetrievalAgent:
         }
         for issue, group in issues:
             child_ids, reranked, query_rankings = self.rank_issue(repository, group, match_by_query)
+            for query, ranking in query_rankings.items():
+                for rank, cid in enumerate(ranking, 1):
+                    audit_ranks.setdefault(query, {}).setdefault(cid, {}).update(
+                        fused=match_by_query[query].index(cid) + 1, final=rank)
             issue_result, issue_refs, issue_conflicts = self.resolve_issue(
                 repository, categories, issue, group[0], child_ids, queries=group,
                 keyword_only_ids=keyword_only_ids)
@@ -394,6 +418,8 @@ class ClauseRetrievalAgent:
                 pool = context.load(old["candidate_ref"], "clause-candidates")
                 if pool["snapshot"] != old["snapshot_ref"]:
                     raise ValueError("snapshot mismatch")
+                for q, ranks in pool.get("ranks", {}).items():
+                    audit_ranks.setdefault(q, ranks)
                 reviews.update({(i, c): d for i, c, d in pool.get("reviews", ())})
                 prior.extend(CANDIDATES.validate_json(json.dumps(pool["rows"])))
                 for link in pool["references"]:
@@ -405,8 +431,10 @@ class ClauseRetrievalAgent:
                 return SearchResult(status="unavailable", gaps=("原合同候选不可读或快照不一致，保留原交付。",))
         deliveries = combine_candidates([*prior, *deliveries])
         if review:
-            reviews[review.issue, review.clause_id] = review.decision
+            for item in review if isinstance(review, list) else [review]:
+                reviews[item.issue, item.clause_id] = item.decision
         candidate_ref = context.save("clause-candidates", {
+            "ranks": audit_ranks,
             "reviews": [[i, c, d] for (i, c), d in reviews.items()],
             "snapshot": task.intake.contract_snapshot_ref, "rows": CANDIDATES.dump_python(deliveries, mode="json"),
             "references": [row.model_dump(mode="json") for row in references.values()],
@@ -416,7 +444,7 @@ class ClauseRetrievalAgent:
             deliveries = apply_reviews(deliveries, reviews)
         issue_results = []
         delivered = {}
-        for (issue, candidates), reserved in zip(deliveries, select_delivery(deliveries, () if prior else task.prior_clause_refs), strict=True):
+        for (issue, candidates), reserved in zip(deliveries, select_delivery(deliveries, () if prior else task.prior_clause_refs, reviews), strict=True):
             chosen = [item for item in candidates if item.clause.clause_id in reserved]
             delivered.update((item.clause.clause_id, item.clause) for item in chosen)
             query_evidence = {query: tuple(item.clause.clause_id for item in chosen if query in item.evidence_queries)
