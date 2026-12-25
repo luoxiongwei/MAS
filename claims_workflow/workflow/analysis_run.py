@@ -23,6 +23,7 @@ from claims_workflow.tools.frontend_tools import ToolContext
 from claims_workflow.workflow.graph import analysis_task_from_state, build_workflow
 from claims_workflow.agent.report_agent import ReportGenerator
 from claims_workflow.paths import DATA_DIR
+from claims_workflow.workflow.run_budget import RunBudget
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,14 @@ def main():
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key and not args.report_only:
         cli.error("请设置 DEEPSEEK_API_KEY。此命令会将事由和模型工具所读取的合同、案例及其他材料内容发送给 DeepSeek。")
+    try:
+        output = run_analysis(args, api_key)
+    except ValueError as error:
+        cli.error(str(error))
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+
+
+def run_analysis(args, api_key, reply=None):
     folder = args.data_dir / args.matter_id.hex
     try:
         receipt = json.loads((folder / "receipt.json").read_text(encoding="utf-8"))
@@ -63,16 +72,22 @@ def main():
         if UUID(claim.matter_id) != args.matter_id:
             raise ValueError("matter mismatch")
         intake = IntakeResult.model_validate_json(json.dumps(front["result"]["intake"]))
-        reply = HumanAnswer.model_validate_json(args.reply_file.read_text(encoding="utf-8-sig")) if args.reply_file else None
+        reply = HumanAnswer.model_validate_json(args.reply_file.read_text(encoding="utf-8-sig")) if args.reply_file else reply
     except (KeyError, OSError, ValueError) as error:
-        cli.exit(1, f"无法读取此事项的前台交付或回复文件（{type(error).__name__}）。\n")
+        raise ValueError("无法读取此事项的前台交付或回复文件。") from error
     scope = sha256(claim.scope_json().encode()).hexdigest()
+    if front.get("scope", scope) != scope:
+        raise ValueError("前台交付与事项版本不一致。")
     checkpoint = args.checkpoint or folder / f"analysis-{scope}.sqlite3"
     if args.report_only and not checkpoint.is_file():
-        cli.error("指定的分析检查点不存在。")
-    with httpx.Client() as client, SqliteSaver.from_conn_string(str(checkpoint)) as saver:
-        clauses = ClauseRetrievalAgent.local(args.data_dir, index_dir=args.index_dir, model_dir=args.model_dir)
-        cases = CaseRetrievalAgent(args.data_dir, args.model_dir)
+        raise ValueError("指定的分析检查点不存在。")
+    thread = args.thread_id or f"{scope}:{args.run_id}"
+    budget = RunBudget(folder, thread, front)
+    with httpx.Client(event_hooks=budget.hooks()) as client, SqliteSaver.from_conn_string(str(checkpoint)) as saver:
+        index = args.index_dir or (Path(os.environ["CLAIMS_QDRANT_PATH"]) if os.getenv("CLAIMS_QDRANT_PATH") else None)
+        models = args.model_dir or (Path(os.environ["CLAIMS_BGE_M3_PATH"]) if os.getenv("CLAIMS_BGE_M3_PATH") else None)
+        clauses = ClauseRetrievalAgent.local(args.data_dir, index_dir=index, model_dir=models)
+        cases = CaseRetrievalAgent(args.data_dir, models)
         if not args.report_only:
             clauses = AdaptiveRetrievalAgent(args.data_dir, "clause-search", clauses, DeepSeekAnalysisPolicy(
                 client, api_key, instructions=CLAUSE_INSTRUCTIONS, max_tokens=512))
@@ -87,16 +102,19 @@ def main():
         analysis_agent = None if args.report_only else AnalysisAgent(args.data_dir, DeepSeekAnalysisPolicy(client, api_key))
         graph = build_workflow(workers, saver, analysis_only=args.analysis_only, analysis_agent=analysis_agent,
                                report_generator=generator)
-        config = {"configurable": {"thread_id": args.thread_id or f"{scope}:{args.run_id}"}, "recursion_limit": 100}
+        config = {"configurable": {"thread_id": thread}, "recursion_limit": 100}
         state = graph.get_state(config)
+        if state.values and (RunInput.model_validate_json(state.values["claim"]) != claim or
+                             ("intake" in state.values and IntakeResult.model_validate_json(state.values["intake"]) != intake)):
+            raise ValueError("检查点与当前输入或受理产物不一致，请新建运行。")
         if args.report_only:
             if state.next or state.values.get("outcome") not in {
                     "analysis_with_gaps", "analysis_ready", "draft_with_gaps", "draft_ready", "draft_incomplete"}:
-                cli.error("检查点没有已完成的分析。")
+                raise ValueError("检查点没有已完成的分析。")
             result = state.values
         elif reply:
             if not state.interrupts:
-                cli.error("当前运行没有待答问题。")
+                raise ValueError("当前运行没有待答问题。")
             pending = state.interrupts[0]
             result = graph.invoke(Command(resume={pending.id: reply.model_dump(mode="json")}), config)
         elif not state.values:
@@ -114,6 +132,8 @@ def main():
             output = {"status": result["outcome"], "analysis_ref": analysis.analysis_ref,
                       "artifact": str(context.scope / f"{analysis.analysis_ref}.json"), "warnings": result["warnings"]}
             saved_draft = DraftResult.model_validate_json(result["draft"]) if result.get("draft") else None
+            if not args.report_only and not args.analysis_only and result["outcome"].startswith("analysis_"):
+                raise ValueError("此运行仅完成分析，请使用 --report-only 或新建完整运行。")
             if args.report_only or (not args.analysis_only and (
                     saved_draft is None or Path(saved_draft.draft_ref).suffix.lower() != ".md")):
                 draft = ReportGenerator(args.data_dir)(DraftTask(
@@ -126,10 +146,18 @@ def main():
                 draft = None
             if draft:
                 output.update(status="draft_incomplete" if draft.delivery_issues else
-                              "draft_with_gaps" if draft.gaps else "draft_ready", warnings=draft.gaps,
+                              "draft_with_gaps" if draft.gaps else "draft_ready", warnings=list(dict.fromkeys((*result["warnings"], *draft.gaps))),
                               document=draft.draft_ref, delivery_issues=draft.delivery_issues,
                               report=str(context.scope / f"{draft.report_ref}.json") if draft.report_ref else None)
-    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return {**output, "usage": budget.snapshot()}
+
+
+def run_web(data_dir, matter_id, run_id, api_key, reply=None):
+    args = argparse.Namespace(data_dir=data_dir, matter_id=matter_id, run_id=run_id,
+                              index_dir=None, model_dir=None,
+                              checkpoint=None, thread_id=None, reply_file=None, report_only=False,
+                              analysis_only=False, deterministic_report=False)
+    return run_analysis(args, api_key, reply)
 
 
 if __name__ == "__main__":

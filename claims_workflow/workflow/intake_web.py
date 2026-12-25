@@ -1,9 +1,11 @@
 import os
+import logging
 from functools import partial
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, NamedTemporaryFile
+from starlette.background import BackgroundTask
 from typing import Literal
 from uuid import UUID, uuid4
 from zipfile import BadZipFile, ZipFile
@@ -14,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile
 
-from claims_workflow.contracts import RunInput
+from claims_workflow.contracts import HumanAnswer, RunInput
 from claims_workflow.paths import DATA_DIR, WEB_DIST
 from claims_workflow.workflow.frontend_jobs import local_indexer, read_status, run_frontend, save_status
 from claims_workflow.tools.frontend_backends import BGE_M3
@@ -76,7 +78,7 @@ async def save_document(file: UploadFile, directory: Path) -> StoredDocument:
     return StoredDocument(id=document_id, filename=name, size_bytes=size, sha256=digest.hexdigest())
 
 
-def create_app(data_dir: Path, *, api_key: str | None = None, indexer=None, run_job=run_frontend) -> FastAPI:
+def create_app(data_dir: Path, *, api_key: str | None = None, indexer=None, run_job=run_frontend, run_chain=None) -> FastAPI:
     app = FastAPI(title="工程索赔受理")
     active = set()
     app.mount("/assets", StaticFiles(directory=WEB_DIR / "assets", check_dir=False), name="assets")
@@ -169,6 +171,82 @@ def create_app(data_dir: Path, *, api_key: str | None = None, indexer=None, run_
         if status["status"] in {"queued", "running"} and matter_id.hex not in active:
             status.update(status="failed", message="前台处理因服务停止而中断，受理材料已保存。")
         return JSONResponse(status, headers={"Cache-Control": "no-store"})
+
+    def run_file(matter_id):
+        folder = data_dir / matter_id.hex
+        if not (folder / "receipt.json").is_file():
+            raise HTTPException(404, "未找到该事项。")
+        return folder / "workflow.json"
+
+    @app.get("/api/intakes/{matter_id}/workflow")
+    def workflow_status(matter_id: UUID):
+        status = read_status(run_file(matter_id))
+        if status["status"] == "running" and matter_id.hex not in active:
+            status.update(status="failed", message="运行中断，可恢复检查点。")
+        return JSONResponse({k: v for k, v in status.items() if k not in {"document", "artifact", "report"}},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/intakes/{matter_id}/workflow", status_code=202)
+    async def advance(matter_id: UUID, background_tasks: BackgroundTasks, reply: HumanAnswer | None = None,
+                      restart: bool = False):
+        path = run_file(matter_id)
+        previous = read_status(path)
+        front = read_status(path.parent / "frontend.json")
+        if not api_key or front["status"] not in ("completed", "partial"):
+            raise HTTPException(409, "前台尚未交付或未配置模型。")
+        if matter_id.hex in active:
+            raise HTTPException(409, "正在执行，请勿重复提交。")
+        if reply:
+            if (restart or not reply.text.strip() or previous["status"] != "awaiting_answer" or
+                    any(previous.get(k) != getattr(reply, k) for k in ("revision_id", "question_id", "issue_id"))):
+                raise HTTPException(409, "补充内容为空或问题版本已变更。")
+        elif not restart and previous["status"] not in ("saved", "failed", "running"):
+            raise HTTPException(409, "请先答复当前问题或新建独立运行。")
+        run_id = uuid4().hex if restart else previous.get("run_id") or uuid4().hex
+        save_status(path, {"status": "running", "run_id": run_id})
+        active.add(matter_id.hex)
+
+        def execute():
+            try:
+                from claims_workflow.workflow.analysis_run import run_web
+                result = (run_chain or run_web)(data_dir, matter_id, run_id, api_key, reply)
+                save_status(path, {**result, "run_id": run_id})
+            except Exception:
+                logging.getLogger(__name__).exception("Workflow failed for %s", matter_id)
+                save_status(path, {"status": "failed", "run_id": run_id,
+                                   "message": "运行中断，请恢复检查点或新建独立运行。"})
+            finally:
+                active.discard(matter_id.hex)
+
+        background_tasks.add_task(execute)
+        return {"status": "running", "run_id": run_id}
+
+    @app.get("/api/intakes/{matter_id}/draft")
+    def download(matter_id: UUID, bundle: bool = False):
+        path = run_file(matter_id)
+        status = read_status(path)
+        document = Path(status.get("document") or ".").resolve()
+        if (not status["status"].startswith("draft_") or not document.is_file()
+                or document.suffix.lower() != ".md"
+                or not document.is_relative_to((path.parent / "artifacts").resolve())):
+            raise HTTPException(404, "暂无可下载工作稿。")
+        if bundle:
+            with NamedTemporaryFile(dir=path.parent, suffix=".zip", delete=False) as stream:
+                archive = Path(stream.name)
+            try:
+                with ZipFile(archive, "w") as package:
+                    package.write(document, document.name)
+                    for item in sorted((document.parent / "案例附件").glob("附件*-*")):
+                        if (item.is_file() and item.suffix.lower() in (".pdf", ".md")
+                                and item.resolve().is_relative_to(document.parent)):
+                            package.write(item, item.relative_to(document.parent).as_posix())
+                return FileResponse(archive, filename="工程索赔工作稿与案例附件.zip",
+                                    background=BackgroundTask(archive.unlink), headers={"Cache-Control": "no-store"})
+            except Exception:
+                archive.unlink(missing_ok=True)
+                raise
+        return FileResponse(document, filename=document.name, media_type="text/markdown",
+                            headers={"Cache-Control": "no-store"})
 
     return app
 

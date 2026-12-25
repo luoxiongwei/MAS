@@ -17,6 +17,32 @@ class ContextTests(unittest.TestCase):
                          [{"result": {"facts": ["event"], "documents": [{"id": "d"}]}}])
         self.assertIn("raw", json.dumps(intake_view(rows, split_ready=False)))
 
+    def test_replay_compound_and_budget_resume(self):
+        import httpx
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from claims_workflow.workflow.context_replay import replay
+        from claims_workflow.workflow.run_budget import RunBudget
+        from claims_workflow.agent.analysis_agent import AnalysisPolicyError
+
+        with TemporaryDirectory() as folder, patch.dict("os.environ", MAS_MAX_CALLS="2"):
+            folder = Path(folder)
+            msg = {"messages":[{"content":json.dumps({"pages": [], "history": [], "feedback": None})}]}
+            (folder / "cases-in-1.json").write_text(json.dumps(msg), encoding="utf-8")
+            display = StringIO()
+            with redirect_stdout(display):
+                replay(folder)
+            self.assertIn("cases 1", display.getvalue())
+            budget = RunBudget(folder, "thread", {"actions":[{}]})
+            budget.before(None)
+            budget.after(httpx.Response(200, json={"usage":{"total_tokens":123}}))
+            restored = RunBudget(folder, "thread", {})
+            self.assertEqual(restored.snapshot(), {"calls":2, "tokens":123, "unreported":0})
+            with self.assertRaises(AnalysisPolicyError):
+                restored.before(None)
+
     def test_snapshot(self):
         steps = [{"query": "a", "result": {"source_count": 2}}, {"result": {"source_count": 1}}]
         for role in ("cases", "contract"):

@@ -9,6 +9,10 @@ const loadingExample = ref(false)
 const sending = ref(false)
 const matter = ref('')
 const job = ref(null)
+const workflow = ref(null)
+const answer = ref('')
+const stages = { running: '检索、分析与起草中', awaiting_answer: '请补充事实', failed: '运行中断',
+  draft_ready: '工作稿已生成', draft_with_gaps: '工作稿已生成，部分依据待核', draft_incomplete: '工作稿不完整' }
 let timer
 
 const template = `项目与背景：【合同签订日期、承包范围、计划开工日期及当时已知条件】。
@@ -25,7 +29,7 @@ const labels = {
 const statuses = { queued: '已受理 · 等待启动', running: '前台处理中', completed: '前台处理完成',
   partial: '已交付 · 有待核项', failed: '处理失败', saved: '材料已保存 · 模型未配置' }
 const statusLabel = computed(() => statuses[job.value?.status] || '等待提交')
-const busy = computed(() => sending.value || ['queued', 'running'].includes(job.value?.status))
+const busy = computed(() => sending.value || workflow.value?.status === 'running' || ['queued', 'running'].includes(job.value?.status))
 const result = computed(() => job.value?.result)
 
 async function addExample() {
@@ -60,6 +64,33 @@ function chooseFiles(event) {
   files.value = Array.from(event.target.files)
 }
 
+async function runWorkflow(method = 'GET', restart = false) {
+  const id = matter.value
+  const last = workflow.value
+  const replying = !restart && method === 'POST' && last?.status === 'awaiting_answer'
+  if (method === 'POST') sending.value = true
+  error.value = ''
+  clearTimeout(timer)
+  try {
+    const response = await fetch(`/api/intakes/${id}/workflow?restart=${restart}`, {
+      method, cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+      body: replying ? JSON.stringify({ text: answer.value.trim(), issue_id: last.issue_id,
+        question_id: last.question_id, revision_id: last.revision_id }) : undefined,
+    })
+    const data = await response.json()
+    if (matter.value !== id) return
+    if (!response.ok) throw new Error(data.detail || '运行失败，请刷新。')
+    workflow.value = data
+    if (replying) answer.value = ''
+    if (data.status === 'running') timer = setTimeout(() => runWorkflow(), 1500)
+  } catch (e) {
+    error.value = e.message
+    if (method === 'GET' && matter.value === id) timer = setTimeout(() => runWorkflow(), 3500)
+  } finally {
+    if (method === 'POST') sending.value = false
+  }
+}
+
 async function poll() {
   if (!matter.value) return
   try {
@@ -67,6 +98,7 @@ async function poll() {
     if (!response.ok) throw new Error('暂时无法读取该事项的处理状态。')
     job.value = await response.json()
     if (['queued', 'running'].includes(job.value.status)) timer = setTimeout(poll, 850)
+    else if (result.value) await runWorkflow()
   } catch (failure) {
     error.value = failure.message
     timer = setTimeout(poll, 3000)
@@ -92,6 +124,8 @@ async function submit() {
     const response = await fetch('/api/intakes', { method: 'POST', body: form })
     const data = await response.json()
     if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '受理提交失败。')
+    workflow.value = null
+    answer.value = ''
     matter.value = data.run_input.matter_id
     history.replaceState(null, '', `?matter=${matter.value}`)
     job.value = { status: 'queued', actions: [] }
@@ -150,6 +184,29 @@ onUnmounted(() => clearTimeout(timer))
       </aside>
     </div>
 
+    <section v-if="result" class="card results" aria-live="polite">
+      <h2>{{ stages[workflow?.status] || '继续索赔分析' }}</h2>
+      <p class="hint">启动后会把事由、补充答复和模型读取的相关材料发送给 DeepSeek，产生 API 费用。</p>
+      <p v-if="workflow?.message">{{ workflow.message }}</p>
+      <template v-if="workflow?.status === 'awaiting_answer'">
+        <label for="answer">{{ workflow.question }}</label>
+        <p v-if="workflow.error" class="error">{{ workflow.error }}</p>
+        <textarea id="answer" v-model="answer" rows="3" placeholder="如实补充即可，不确定的内容可以说明不清楚。"></textarea>
+        <button :disabled="busy || !answer.trim()" @click="runWorkflow('POST')">提交答复并继续</button>
+      </template>
+      <button v-else-if="['saved','failed'].includes(workflow?.status)" :disabled="busy" @click="runWorkflow('POST')">
+        {{ workflow.status === 'failed' ? '恢复运行' : '启动双源检索与起草' }}
+      </button>
+      <a v-if="workflow?.status.startsWith('draft_')" :href="`/api/intakes/${matter}/draft`">下载 Markdown 工作稿</a>
+      <a v-if="workflow?.status.startsWith('draft_')" class="receipt" :href="`/api/intakes/${matter}/draft?bundle=true`">下载工作稿与案例附件包</a>
+      <p v-if="workflow?.usage" class="hint">累计调用 {{ workflow.usage.calls }} 次 · 已报告 {{ workflow.usage.tokens }} Token</p>
+      <button v-if="workflow?.status.startsWith('draft_') || workflow?.status === 'failed'" class="secondary"
+        :disabled="busy" @click="runWorkflow('POST', true)">重新运行分析</button>
+      <details v-if="workflow?.warnings?.length || workflow?.delivery_issues?.length">
+        <summary>查看运行缺口及交付提示</summary>
+        <ul><li v-for="w in [...(workflow.warnings || []), ...(workflow.delivery_issues || [])]" :key="w">{{ w }}</li></ul>
+      </details>
+    </section>
     <section v-if="result" class="card results" aria-labelledby="result-heading">
       <div class="result-title"><h2 id="result-heading">前台产物</h2><span>{{ result.model }}</span></div>
       <dl class="metrics">

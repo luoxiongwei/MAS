@@ -33,6 +33,55 @@ class IntakeTests(unittest.TestCase):
             stored = Path(folder) / run_input.matter_id / f"{run_input.document_ids[0]}.pdf"
             self.assertEqual(stored.read_bytes(), self.pdf)
 
+    def test_web_graph_pause_resume_and_download(self):
+        from unittest.mock import patch
+        from claims_workflow.agent.frontend_react import ToolCall
+        from claims_workflow.contracts import IntakeResult
+        def front(claim, folder, *args):
+            intake = IntakeResult(search_terms=("停工",), gaps=("合同索引缺失",))
+            save_status(folder / claim.matter_id / "frontend.json",
+                        {"status": "partial", "result": {"intake": intake.model_dump(mode="json")}})
+        def policy(self, *, tools, inputs):
+            if "finish_report" in tools:
+                return ToolCall(name="finish_report", arguments={"reason":"已核对"})
+            if not inputs["replies"]:
+                return ToolCall(name="ask_user", arguments=dict(issue_id="work", text="是否复工？",
+                    options=[dict(answer="是", effect="核查复工日期"), dict(answer="否", effect="核查停工状态")]))
+            if not inputs["submitted_issues"]:
+                return ToolCall(name="submit_issue", arguments=dict(
+                    issue_id="work", title="停工", phase="施工经过", employer_position={"text": "待核"},
+                    contractor_position={"text": "停工"}, facts=[{"text":"停工", "status":"待核"}],
+                    parties=[dict(party=p, obligation={"text":"待核"}, responsibility="待核",
+                                  conduct_and_causation={"text":"待核"}) for p in ("承包人","发包人")],
+                    rights=[], exceptions=[], exception_review="暂无依据",
+                    counter_arguments=[{"text":"待核"}], evidence_gaps=[]))
+            return ToolCall(name="complete_analysis", arguments={"assessment":{"overview":"待核"}})
+        with TemporaryDirectory() as folder, TestClient(create_app(Path(folder), api_key="dummy", run_job=front)) as client, \
+                patch("claims_workflow.agent.deepseek_analysis.DeepSeekAnalysisPolicy.__call__", policy), \
+                patch("httpx.HTTPTransport.handle_request", side_effect=AssertionError("禁止外部调用")) as network:
+            data = client.post("/api/intakes", data={"statement": self.statement},
+                               files={"documents": ("合同.pdf", self.pdf)}).json()
+            base = "/api/intakes/" + data["run_input"]["matter_id"]
+            url = base + "/workflow"
+            self.assertEqual(client.post(url).status_code, 202)
+            question = client.get(url).json()
+            self.assertEqual(question["status"], "awaiting_answer", question)
+            reply = {k:question[k] for k in ("issue_id", "question_id", "revision_id")}
+            self.assertEqual(client.post(url, json={**reply,"text":"否","question_id":"old"}).status_code, 409)
+            self.assertEqual(client.post(url, json={**reply,"text":"否"}).status_code, 202)
+            done = client.get(url).json()
+            self.assertTrue(done["status"].startswith("draft_"), done)
+            self.assertEqual(done["run_id"], question["run_id"])
+            self.assertIn("合同索引缺失", done["warnings"])
+            self.assertNotIn("document", done)
+            self.assertIn("索赔报告", client.get(base + "/draft").text)
+            from zipfile import ZipFile
+            from io import BytesIO
+            with ZipFile(BytesIO(client.get(base + "/draft?bundle=true").content)) as bundle:
+                self.assertIn("工程索赔工作稿.md", bundle.namelist())
+            self.assertEqual(client.post(url).status_code, 409)
+            network.assert_not_called()
+
     def test_validation_leaves_no_partial_record(self):
         with TemporaryDirectory() as folder, TestClient(create_app(Path(folder))) as client:
             empty = client.post("/api/intakes", data={"statement": "   "}, files={"documents": ("合同.pdf", self.pdf)})
