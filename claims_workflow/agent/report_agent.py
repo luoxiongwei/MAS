@@ -218,6 +218,11 @@ class ReportGenerator:
         report = self.build_report(task, context, excerpts=excerpts)
         delivery = build_delivery(report, claim.claimant_role)
         report, delivery, recheck = self.review(task, report, delivery)
+        if recheck:
+            return DraftResult(draft_ref="pending:analysis", recheck=recheck, gaps=report.gaps)
+        if task.analysis.incomplete:
+            delivery = delivery.model_copy(update={"validation_issues": (*delivery.validation_issues,
+                                             "分析或退回复核未完成，仅供核查。")})
         if len(delivery.litigation_rights) > 1 and report.assessment is None:
             delivery = delivery.model_copy(update={"validation_issues": (*delivery.validation_issues,
                 "缺少全案综合判断，须核对请求之间的相容性。")})
@@ -341,7 +346,7 @@ class ReportGenerator:
             evidence, evidence_gaps = collect_evidence(task.analysis_task, context)
         except (KeyError, TypeError, ValueError, OSError, ToolFailure):
             evidence, evidence_gaps = {}, ("来源产物结构不完整，当前无法复核引用。",)
-        gaps = list(evidence_gaps)
+        gaps = [*task.warnings, *task.analysis.gaps, *evidence_gaps]
         issues = []
         sources = {}
         analysis = {}

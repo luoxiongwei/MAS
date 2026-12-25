@@ -120,6 +120,17 @@ class FrontendTests(unittest.TestCase):
         self.assertTrue(IntakeResult.model_validate_json(result["intake"]).contract_snapshot_ref)
         self.assertEqual(self.parse_calls, 1)
 
+    def test_new_revision_does_not_inherit_prior_actions(self):
+        def front(*, observations, **kw):
+            self.assertFalse(observations)
+            return Decision(action=IntakeResult(search_terms=("停工",), gaps=("缺口",)), tokens_used=1)
+        graph = build_frontend_react(build_frontend_tools(None), front, intake_dir=self.root,
+                                     artifact_dir=self.root / "a", checkpointer=InMemorySaver())
+        for rev in ("1", "2"):
+            claim = self.claim.model_copy(update={"revision_id": rev})
+            graph.invoke({"claim": claim.model_dump_json()}, self.config)
+            self.assertEqual(graph.get_state(self.config).values["steps"], 1)
+
     def test_whitelist_budget_and_document_scope(self):
         def policy(**inputs):
             if inputs["observations"]:

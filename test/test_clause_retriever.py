@@ -147,6 +147,8 @@ class ClauseRetrieverTests(unittest.TestCase):
         row = review["steps"][-1]["quality"]["candidates"][0]
         self.assertEqual(row["review"], "adverse")
         self.assertTrue(row["ranks"])
+        self.assertTrue(row["verified"])
+        self.assertFalse(any(r["reranked"] for r in row["ranks"].values()))
         self.assertEqual(row["delivered"], "supporting")
 
     def test_clause_review_survives_another_recall(self):

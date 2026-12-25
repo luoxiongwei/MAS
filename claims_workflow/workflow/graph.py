@@ -100,7 +100,15 @@ def build_workflow(workers: Workers, checkpointer: BaseCheckpointSaver, *, front
                 prior_cases = SearchResult.model_validate_json(state["cases"])
                 task = task.model_copy(update={"prior_case_detail_refs": prior_cases.detail_refs,
                                                "case_follow_up_issue": case_issue})
-            return operation(task)
+            result = operation(task)
+            consolidated = result.case_delivery_consolidated or result.clause_delivery_consolidated
+            if consolidated and (not result.detail_refs or
+                    (target == "cases" and (not result.case_delivery_consolidated or not result.library_version)) or
+                    (target == "clauses" and not result.clause_delivery_consolidated)):
+                return SearchResult(status="unavailable", gaps=("检索交付类型、版本或明细引用不完整。",))
+            if consolidated and not result.source_refs and not result.gaps:
+                return result.model_copy(update={"status": "partial", "gaps": ("未交付可用材料。",)})
+            return result
         except RetrievalUnavailable:
             label = "案例" if target == "cases" else "合同条款"
             return SearchResult(status="unavailable", gaps=(f"{label}检索暂时不可用。",))

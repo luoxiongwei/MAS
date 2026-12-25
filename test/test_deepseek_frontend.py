@@ -51,10 +51,10 @@ class DeepSeekFrontendTests(unittest.TestCase):
             event = tools["extract_facts"]["$defs"]["EventResponsibility"]
             self.assertIn("reason", event["required"])
             self.assertNotIn("rationale", payload["messages"][0]["content"])
-            self.assertEqual(tools["submit_intake"], IntakeSubmission.model_json_schema())
+            self.assertNotIn("submit_intake", tools)
             observed = json.loads(payload["messages"][1]["content"])["observations"]
             self.assertEqual(observed[0]["result"]["cleanup_summary"]["removed_watermark_count"], 22)
-            return tool_response("submit_intake", {"search_terms": ["停工"], "gaps": []})
+            return tool_response("embed_and_index", {})
 
         observations = [{"tool": "split_clauses", "status": "ok", "result": {
             "ref": "clauses-id", "chunks_ref": "chunks-id", "clauses": 6,
@@ -64,8 +64,8 @@ class DeepSeekFrontendTests(unittest.TestCase):
             policy = DeepSeekFrontendPolicy(client, "test-key")
             result = policy(claim=claim, tools=build_frontend_tools(None).schemas(), observations=observations,
                             remaining_tokens=1000, remaining_seconds=10)
-        self.assertEqual(result.action.search_terms, ("停工",))
-        self.assertEqual(result.action.chunks_ref, "chunks-id")
+        self.assertEqual(result.action.name, "embed_and_index")
+        self.assertEqual(result.action.arguments["ref"], "chunks-id")
 
     def test_known_watermark_guard_reopens_split_then_rebinds_index(self):
         claim = demo_input()

@@ -145,7 +145,7 @@ class AnalysisTests(unittest.TestCase):
                 issue_id="work", conflict="事由只提到停工", impact="不宜给出无条件费用建议") if task.allow_recheck else None)
 
         with TemporaryDirectory() as tmp, SqliteSaver.from_conn_string(":memory:") as saver:
-            graph = build_workflow(Workers(), saver, analysis_agent=AnalysisAgent(Path(tmp), policy), report_generator=generate)
+            graph = build_workflow(Workers(), saver, analysis_agent=AnalysisAgent(Path(tmp), policy, max_steps=2), report_generator=generate)
             state = graph.invoke({"claim": claim.model_dump_json()}, {"configurable": {"thread_id": claim.matter_id}})
         self.assertEqual(calls, [True, False])
         self.assertEqual(state["outcome"], "draft_ready")
@@ -171,7 +171,7 @@ class AnalysisTests(unittest.TestCase):
                 self.assertEqual(len(inputs["follow_up_results"]), 2)
                 row = next(row for row in inputs["initial_material"] if row["kind"] == "answer")
                 return issue("permit", "缔约背景", f"已答复：{answer}", {"ref": row["ref"], "quote": answer})
-            return action("complete_analysis")
+            return action("complete_analysis", assessment={"overview": "根据答复分别核查许可和停工。"})
 
         path = str(data / "checkpoints.sqlite")
         agent = AnalysisAgent(data, policy)
@@ -218,6 +218,31 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(state["outcome"], "analysis_with_gaps")
             self.assertTrue(any("调用上限" in gap for gap in state["warnings"]))
 
+    def test_coverage_and_assessment_before_finish(self):
+        from claims_workflow.contracts import SearchTask, AnalysisTask
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            claim = demo_input().model_copy(update={"matter_id": uuid4().hex})
+            ctx = ToolContext(claim, root, root / claim.matter_id / "artifacts")
+            ref = ctx.save("matter", {"event_responsibilities": [
+                {"event_keyword": name} for name in ("停工", "复工")]})
+            task = AnalysisTask(search=SearchTask(claim=claim, intake=IntakeResult(matter_ref=ref, search_terms=())),
+                                cases=SearchResult(status="ok"), clauses=SearchResult(status="ok"), follow_up_used=False)
+            def run(*, tools, inputs):
+                obs = inputs["observations"]
+                if not obs:
+                    return issue("work", "施工经过", "停工", {"ref": inputs["initial_material"][0]["ref"], "quote": "停工令"})
+                if len(obs) == 1:
+                    return action("complete_analysis")
+                if len(obs) == 2:
+                    self.assertEqual(obs[-1]["error"], "invalid_arguments")
+                    return action("complete_analysis", assessment={"overview": "停工"})
+                self.assertEqual(obs[-1]["error"], "incomplete_coverage")
+                return action("complete_analysis", assessment={"overview": "合并核对"}, coverage={"复工": "work"})
+            result, _ = AnalysisAgent(root, run, max_steps=4).run(task, None)
+            self.assertFalse(result.incomplete)
+            self.assertEqual(ctx.load(result.analysis_ref, "analysis")["coverage"], {"停工":"work", "复工":"work"})
+
     def test_model_function_call_adapter(self):
         tools = {"read_evidence": {"description": "查切片", "parameters": {"type": "object"}}}
         inputs = {"statement": "合同事由", "replies": [{"text": "补充事由"}]}
@@ -254,7 +279,7 @@ class AnalysisTests(unittest.TestCase):
 
             def policy(*, inputs, tools):
                 if inputs["submitted_issues"]:
-                    return action("complete_analysis")
+                    return action("complete_analysis", assessment={"overview": "按停工令核对履约情况。"})
                 row = inputs["initial_material"][0]
                 return issue("suspension", "施工经过", "停工", {"ref": row["ref"], "quote": "停工令"})
 

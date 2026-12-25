@@ -1,4 +1,6 @@
 import json
+from hashlib import sha256
+from uuid import uuid4
 import logging
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -61,11 +63,13 @@ def run_frontend(claim: RunInput, data_dir: Path, api_key: str | None = None, in
     folder = data_dir / claim.matter_id
     status_path = folder / "frontend.json"
     artifact_dir = folder / "artifacts"
+    run_id = uuid4().hex
+    scope = sha256(claim.scope_json().encode()).hexdigest()
     actions = []
     page_progress = None
 
     def publish(status, **details):
-        save_status(status_path, {"status": status, "actions": actions, "page_progress": page_progress, **details})
+        save_status(status_path, {"status": status, "run_id": run_id, "scope": scope, "actions": actions, "page_progress": page_progress, **details})
 
     def on_page(page, total):
         nonlocal page_progress
@@ -97,7 +101,7 @@ def run_frontend(claim: RunInput, data_dir: Path, api_key: str | None = None, in
 
             graph = build_frontend_react(registry, policy, intake_dir=data_dir, artifact_dir=artifact_dir,
                                          checkpointer=saver, budget=ReActBudget(steps=10, seconds=600))
-            config = {"configurable": {"thread_id": f"front-{claim.matter_id}"}}
+            config = {"configurable": {"thread_id": f"front-{scope}-{run_id}"}}
             state = graph.invoke({"claim": claim.model_dump_json()}, config)
             observations = graph.get_state(config).values.get("observations", [])
             for action, result in zip(actions, observations):

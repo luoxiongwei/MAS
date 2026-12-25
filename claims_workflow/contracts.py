@@ -114,6 +114,7 @@ class AnalysisTask(Contract):
 
 
 class AnalysisResult(Contract):
+    incomplete: bool = False
     analysis_ref: str = Field(min_length=1)
     follow_up: RetrievalRequest | None = None
     question: str | None = Field(default=None, min_length=1)

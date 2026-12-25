@@ -380,11 +380,12 @@ class ClauseRetrievalAgent:
             for query, ranking in match_by_query.items()
         }
         for issue, group in issues:
-            child_ids, reranked, query_rankings = self.rank_issue(repository, group, match_by_query)
+            scored = set()
+            child_ids, reranked, query_rankings = self.rank_issue(repository, group, match_by_query, scored)
             for query, ranking in query_rankings.items():
                 for rank, cid in enumerate(ranking, 1):
                     audit_ranks.setdefault(query, {}).setdefault(cid, {}).update(
-                        fused=match_by_query[query].index(cid) + 1, final=rank)
+                        fused=match_by_query[query].index(cid) + 1, final=rank, reranked=(query, cid) in scored)
             issue_result, issue_refs, issue_conflicts = self.resolve_issue(
                 repository, categories, issue, group[0], child_ids, queries=group,
                 keyword_only_ids=keyword_only_ids)
@@ -493,7 +494,7 @@ class ClauseRetrievalAgent:
         return SearchResult(status=report.status, source_refs=tuple(clause.clause_id for clause in report.clauses),
                             detail_refs=(detail_ref,), gaps=report.gaps, clause_delivery_consolidated=True)
 
-    def rank_issue(self, repository, queries, match_by_query):
+    def rank_issue(self, repository, queries, match_by_query, scored=None):
         by_query = {query: [key for key in dict.fromkeys(match_by_query[query]) if key in repository.child_records]
                     for query in dict.fromkeys(queries)}
         rankings = list(by_query.values())
@@ -510,6 +511,8 @@ class ClauseRetrievalAgent:
             order = self.reranker.rank(query, [repository.child_records[key]["embedding_text"] for key in candidates])
             if order is not None:
                 reranked = True
+                if scored is not None:
+                    scored.update((query, key) for key in candidates)
                 rankings_for_query = iter(candidates[index] for index in order)
                 ranking[:] = [next(rankings_for_query) if key in shortlist else key for key in ranking]
         return (merge_rankings(rankings) if reranked else combined), reranked, by_query

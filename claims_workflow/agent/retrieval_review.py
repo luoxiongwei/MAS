@@ -13,6 +13,24 @@ from .case_retriever import (CaseLibrary, build_case_tools, complete_case_search
                              comparison_details, claim_outcomes)
 
 
+class ReviewEffect(Contract):
+    added: tuple[tuple[str, str], ...]
+    removed: tuple[tuple[str, str], ...]
+    errors: tuple[str, ...]
+
+
+class DirectoryPage(Contract):
+    issue: str
+    items: list[dict]
+    next_offset: int | None
+
+
+class ReadPage(Contract):
+    ref: str
+    text: str = Field(min_length=1, max_length=1800)
+    next_offset: int | None
+
+
 class Search(SearchAgain):
     issue: str = Field(min_length=1)
     missing_condition: str = Field(min_length=1, max_length=240)
@@ -53,7 +71,7 @@ def case_rows(report, library, pool):
         for sid, raw in card["slices"].items():
             for issue in report["issue_queries"]:
                 key = (issue, cid, sid)
-                order = report["issue_candidates"].get(issue, [])
+                order = report.get("issue_rankings", {}).get(issue, [])
                 pos = order.index(cid) + 1 if cid in order else None
                 hit = candidates.get(key, selected.get(key, {}))
                 checked = "智能体核读" in hit.get("retrieval_basis", ())
@@ -79,7 +97,7 @@ def case_update(reader, context, report, decisions, rows):
         match = {k: raw[k] for k in ("slice_id", "keywords", "responsibility", "contents")}
         basis = d.reason + "。差异：" + d.difference
         previous = rows[d.issue, d.ref]
-        match.update(score=previous["score"] or 0.0, matched_terms=previous["terms"], basis=basis, retrieval_basis=["智能体核读"],
+        match.update(case_rank=previous["case_rank"], score=previous["score"] or 0.0, matched_terms=previous["terms"], basis=basis, retrieval_basis=["智能体核读"],
                      claim_outcomes=outcomes, adverse_clues=[item for item in outcomes
                          if item["issue_match"] and item["direction"] == "对承包方不利"],
                      comparison=comparison_details(d.issue, raw, {"matched_terms": [], "focus_phrase": basis}))
@@ -99,9 +117,11 @@ class Review:
             self.library = CaseLibrary.load(agent.data_dir, initial.library_version)
             self.reader = build_case_tools(self.library, agent.data_dir / "models" / "bge-m3-int8")
         self.read = {}
+        self.reviewed = set()
         self.seen = set()
         self.searches = 2
         self.focus = self.target
+        self.supplementary = {self.target} if task.follow_up else set()
         self.refresh(initial)
         if self.cases:
             self.seen.update((i, "".join(q.split()).casefold()) for i, q in self.report["issue_queries"].items())
@@ -136,11 +156,12 @@ class Review:
             rows.sort(key=lambda r: (not r["delivered"], r["case_rank"] or 999, -(r["score"] or 0)))
         else:
             # Surface follow-up hits before high-ranked but unrelated prior hits.
-            query = self.latest_query(issue) if self.focus == issue else ""
+            query = self.latest_query(issue) if issue in self.supplementary else ""
             rows.sort(key=lambda r: (r["ranks"].get(query, {}).get("final", 999), r["pool_rank"]))
         keys = ("ref", "title", "part", "number", "case_rank", "pool_rank", "score", "delivered", "review")
-        return {"issue": issue, "items": [{k: r[k] for k in keys if k in r} for r in rows[offset:offset+limit]],
-                "next_offset": offset+limit if offset+limit < len(rows) else None}
+        return DirectoryPage(issue=issue, items=[{k: r[k] for k in keys if k in r}
+                                                for r in rows[offset:offset+limit]],
+                             next_offset=offset+limit if offset+limit < len(rows) else None).model_dump()
 
     def latest_query(self, issue):
         return next((i["queries"][-1] for i in self.report["issues"] if i["issue"] == issue and i["queries"]), "")
@@ -175,7 +196,8 @@ class Review:
                 continue
             if not self.cases or action.field == "event":
                 self.read.setdefault(key, []).append(part)
-            output.append({**row, "text": part, "next_offset": end if end < len(text) else None})
+            page = ReadPage(ref=ref, text=part, next_offset=end if end < len(text) else None)
+            output.append({**row, **page.model_dump()})
         return output
 
     def search(self, action):
@@ -195,6 +217,7 @@ class Review:
             raise ValueError("补查不可用，保留上次结果")
         self.refresh(result)
         self.focus = action.issue
+        self.supplementary.add(action.issue)
 
     def select(self, action):
         valid, errors = {}, []
@@ -224,6 +247,10 @@ class Review:
                 expected = {"include": "recommended", "adverse": "supporting", "exclude": None}.get(d.role, d.role)
                 if actual != expected:
                     errors.append(f"{d.ref} 未实现预期选择，请核对配额和冲突")
+                else:
+                    self.reviewed.add(key)
+        if action.finish and any(r["review"] != "exclude" for r in self.rows.values()) and not self.reviewed:
+            errors.append("请核读关键候选，并至少提交一项有原文依据的复核决定。")
         return errors
 
     def run(self):
@@ -236,6 +263,7 @@ class Review:
         feedback = None
         gap = "复核预算用完，保留当前有效材料。"
         gaps = ()
+        empty_finishes = 0
         budget = 12 if self.cases else 10
         for turn in range(budget):
             visible = {k: v for k, v in schemas.items() if (turn < budget-1 or k == select)
@@ -243,7 +271,8 @@ class Review:
             active = [self.focus] if self.focus in self.issues else self.issues
             view = {"statement": self.task.claim.statement, "replies": [r.answer.text for r in self.task.replies],
                     "target": self.target, "goal": self.task.follow_up, "coverage": self.coverage["coverage"],
-                    "pages": [self.page(i, limit=10 if len(active)==1 else 3) for i in active],
+                    "pages": [self.page(i, limit=10 if len(active)==1 else 3) for i in active
+                              if not (isinstance(feedback, dict) and feedback.get("issue") == i and "items" in feedback)],
                     "history": history, "feedback": feedback, "remaining_turns": budget-turn,
                     "remaining_searches": self.searches, "gaps": self.current.gaps[:5]}
             if self.cases:
@@ -272,22 +301,36 @@ class Review:
                 else:
                     errors = self.select(action)
                     gaps = action.gaps
+                    if action.finish and not action.decisions and errors:
+                        empty_finishes += 1
                 after = {k for k,v in self.rows.items() if v["delivered"]}
-                feedback = {"added": sorted(after-before), "removed": sorted(before-after), "errors": errors}
+                feedback = ReviewEffect(added=tuple(sorted(after-before)), removed=tuple(sorted(before-after)),
+                                        errors=tuple(errors)).model_dump(mode="json")
                 entry["effect"] = feedback
                 steps.append({"result_ref": self.current.detail_refs[0], **feedback})
                 if call.name == select:
                     history.append({"changes": [(d.issue,d.ref,d.role) for d in action.decisions], **feedback})
+                    if empty_finishes >= 2:
+                        gap = "重复空提交，停止复核并标记缺口。"
+                        break
                     if action.finish and not errors:
                         gap = None
                         break
-            except (ValidationError, ValueError, ToolFailure, RetrievalUnavailable) as exc:
+            except (ValidationError, ValueError, KeyError, OSError, ToolFailure, RetrievalUnavailable) as exc:
                 feedback = {"error": str(exc)[:300]}
                 entry["effect"] = feedback
         if self.target:
-            verified = any(key[0] == self.target and row["delivered"] and key in self.read
+            verified = any(key[0] == self.target and row["delivered"] and key in self.reviewed
                            for key, row in self.rows.items())
             if not verified:
                 gaps = (*gaps, f"补查「{self.target}」未核读对应交付，请勿视为缺口已解决。")
+        for row in self.coverage["candidates"]:
+            row["verified"] = (row["issue"], row["ref"]) in self.reviewed
+        self.coverage["reviewed_count"] = len(self.reviewed)
+        checked = {k[0] for k in self.reviewed if self.rows.get(k, {}).get("delivered")}
+        self.coverage["unchecked_issues"] = [i for i in self.issues
+            if self.coverage["coverage"][i]["selected"] and i not in checked]
+        if self.rows and not self.reviewed:
+            gaps = (*gaps, "本轮未完成任何有原文依据的复核，保留初检候选。")
         steps.append({"quality": self.coverage})
         return self.agent.finish(self.context, [self.current], steps, trace, gap, review_gaps=gaps)

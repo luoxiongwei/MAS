@@ -6,7 +6,7 @@ import logging
 
 def enabled(stage):
     # Independent switches for controlled comparisons and rollback.
-    stages = os.getenv("MAS_CONTEXT", "").split(",")
+    stages = os.getenv("MAS_CONTEXT", "front,contract,cases,analysis,report,repair").split(",")
     return stage in stages
 
 
@@ -59,7 +59,7 @@ def analysis_view(payload):
     views = [{"issue_id": i["issue_id"], "title": i["title"], "status": "待重新核验"}
              if i["issue_id"] in stale else issue_view(i) for i in payload["submitted_issues"]]
     obs = payload["observations"]
-    focus = next((x["result"]["issue_id"] for x in reversed(obs)
+    focus = payload.get("focus") or next((x["result"]["issue_id"] for x in reversed(obs)
                   if x["tool"] == "focus_issue" and "result" in x), None)
     catalog = payload.get("issue_catalog", {})
     if focus in catalog:

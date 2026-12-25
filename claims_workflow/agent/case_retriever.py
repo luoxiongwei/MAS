@@ -223,6 +223,7 @@ class CaseSearchReport(Contract):
     candidate_order: tuple[str, ...]
     adverse_searches: tuple[str, ...] = ()
     issue_queries: dict[str, str] = {}
+    issue_rankings: dict[str, tuple[str, ...]] = {}
     issue_candidates: dict[str, tuple[str, ...]] = {}
     candidate_ref: str | None = None
     excluded_slices: tuple[tuple[str, str, str], ...] = ()
@@ -378,10 +379,12 @@ def complete_case_search(context, reports, *, excluded=()):
     latest = reports[-1]
     issues = {}
     candidates = {}
+    rankings = {}
     cards = {}
     excluded = {*excluded, *(tuple(entry) for report in reports for entry in report.get("excluded_slices", ()))}
     for report in reports:
         issues.update(report.get("issue_queries", {}))
+        rankings.update(report.get("issue_rankings", {}))
         for issue, order in report.get("issue_candidates", {}).items():
             candidates[issue] = list(dict.fromkeys((*candidates.get(issue, ()), *order)))
         source = report
@@ -430,7 +433,7 @@ def complete_case_search(context, reports, *, excluded=()):
     pool = context.save("case-candidates", {"library_version": latest["library_version"],
                                               "cases": list(cards.values())})
     report = CaseSearchReport.model_validate_json(json.dumps({
-        **latest, "cases": selected, "issue_queries": issues, "issue_candidates": candidates,
+        **latest, "cases": selected, "issue_queries": issues, "issue_candidates": candidates, "issue_rankings": rankings,
         "candidate_order": list(dict.fromkeys(key for order in candidates.values() for key in order)),
         "candidate_ref": pool, "excluded_slices": sorted(excluded), "gaps": [*degraded, *missing],
     }, ensure_ascii=False))
@@ -494,12 +497,14 @@ class CaseRetrievalAgent:
         by_issue = merge_rankings(rankings[q] for q in dict.fromkeys(issues.values()))
         shortlist = merge_rankings((rankings.get(statement, ()), by_issue))[:CASE_LIMIT]
         for issue, query in issues.items():
-            candidate_by_issue[issue] = shortlist
-            for rank, key in enumerate(shortlist):
+            # Keep a local best match eligible even if other issues dominated fusion.
+            candidates = list(dict.fromkeys([*shortlist, *rankings[query][:1]]))
+            candidate_by_issue[issue] = candidates
+            for key in candidates:
                 hits = call("search_slices", case_id=key, issue=query)["hits"]
                 hits = [hit for hit in hits if query == issue or qualify(issue, library.cases[key]["slices"][hit["slice_id"]])]
                 if hits:
-                    card_hits.setdefault(key, {})[issue] = [(rank, hit) for hit in hits]
+                    card_hits.setdefault(key, {})[issue] = hits
 
         cards = []
         for key, matches in card_hits.items():
@@ -508,11 +513,12 @@ class CaseRetrievalAgent:
             card["issues"] = {}
             for issue, hits in matches.items():
                 selected = []
-                for rank, hit in hits:
+                for hit in hits:
                     raw = call("read_slice", case_id=key, slice_id=hit["slice_id"])
                     selected.append({
                         **{field: raw[field] for field in ("slice_id", "keywords", "responsibility", "contents")},
-                        **hit, "case_rank": rank + 1,
+                        **hit, "case_rank": rankings[issues[issue]].index(key) + 1
+                        if key in rankings[issues[issue]] else None,
                         "comparison": comparison_details(issue, raw, hit),
                     })
                 card["issues"][issue] = selected
@@ -520,6 +526,7 @@ class CaseRetrievalAgent:
         report = CaseSearchReport(library_version=library.version, query=task.follow_up or "按争点查询",
                                   backend="case_card_fallback" if degraded else "qdrant_hybrid",
                                   candidate_order=tuple(dict.fromkeys(key for keys in candidate_by_issue.values() for key in keys)),
+                                  issue_rankings={i: tuple(rankings[q]) for i, q in issues.items()},
                                   issue_queries=issues, issue_candidates={key: tuple(value) for key, value in candidate_by_issue.items()},
                                   rerank_backend="bge-reranker-v2-m3-int8" if reranked else "rules",
                                   cases=tuple(CaseDetail.model_validate_json(json.dumps(card, ensure_ascii=False))

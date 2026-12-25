@@ -108,7 +108,13 @@ class DeepSeekFrontendPolicy:
                 parameters["properties"].pop("contract_document_ids", None)
                 parameters["required"].remove("contract_document_ids")
             functions.append({"type": "function", "function": {"name": name, **spec, "parameters": parameters}})
-        if observations:
+        mandatory = {"parse_document", "extract_facts", "split_clauses", "embed_and_index", "link_references"}
+        pending = (available & mandatory) - attempted
+        if last_split >= 0:
+            recent = {item["tool"] for item in observations[last_split + 1:]}
+            pending.update((available & {"link_references", "embed_and_index"}) - recent)
+        can_submit = bool(observations) and not pending and not cleanup_pending
+        if can_submit:
             functions.append({"type": "function", "function": {
                 "name": "submit_intake", "description": "处理完成后交付检索词与缺口，系统会附上已产生的引用。",
                 "parameters": IntakeSubmission.model_json_schema(),
@@ -141,7 +147,7 @@ class DeepSeekFrontendPolicy:
             function = calls[0]["function"]
             name, raw_args = function["name"], function["arguments"]
             arguments = json.loads(raw_args)
-            if name == "submit_intake":
+            if name == "submit_intake" and can_submit:
                 references = {field: successful.get(tool, {}).get("ref") for field, tool in OUTPUT_REFS.items()}
                 references["chunks_ref"] = successful.get("split_clauses", {}).get("chunks_ref")
                 submission = IntakeSubmission.model_validate_json(raw_args)

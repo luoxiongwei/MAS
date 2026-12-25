@@ -119,26 +119,44 @@ def build_frontend_react(registry: ToolRegistry, policy: DecisionPolicy, *, inta
         if state.get("intake"):
             return {}
         observations = state.get("observations", [])
-        available = {item["tool"]: item["result"].get("ref")
-                     for item in observations if item["status"] == "ok"}
+        available = {}
+        for item in observations:
+            if item["status"] != "ok":
+                continue
+            if item["tool"] == "parse_document":
+                for dependent in ("split_clauses", "link_references", "embed_and_index"):
+                    available.pop(dependent, None)
+            if item["tool"] == "split_clauses":
+                available.pop("link_references", None)
+                available.pop("embed_and_index", None)
+            available[item["tool"]] = item["result"].get("ref")
         chunks = next((item["result"].get("chunks_ref") for item in reversed(observations)
                        if item["tool"] == "split_clauses" and item["status"] == "ok"), None)
         gaps = [state.get("stop_reason", "前台达到运行预算，部分产物待核。"), *observed_gaps(observations)]
         for tool, label in (("extract_facts", "结构化事实"), ("embed_and_index", "合同快照")):
             if not available.get(tool):
                 gaps.append(f"未生成{label}。")
-        return {"intake": IntakeResult(
+        result = IntakeResult(
             matter_ref=available.get("extract_facts"), contract_snapshot_ref=available.get("embed_and_index"),
-            parsed_ref=available.get("parse_document"), clauses_ref=available.get("split_clauses"), chunks_ref=chunks,
+            parsed_ref=available.get("parse_document"), clauses_ref=available.get("split_clauses"), chunks_ref=chunks if available.get("split_clauses") else None,
             links_ref=available.get("link_references"),
             search_terms=(context(state).claim.statement,), gaps=tuple(gaps),
-        ).model_dump_json()}
+        )
+        try:
+            registry.invoke("validate_schema", {"result": result.model_dump(mode="json")}, context(state))
+        except ToolFailure as exc:
+            result = IntakeResult(search_terms=result.search_terms, gaps=(*result.gaps, str(exc)))
+        return {"intake": result.model_dump_json()}
 
     graph = StateGraph(ReActState, input_schema=FrontendInput, output_schema=FrontendOutput)
     graph.add_node("decide", decide)
     graph.add_node("dispatch", dispatch)
     graph.add_node("finish", finish)
-    graph.add_edge(START, "decide")
+    # A new graph input starts a fresh attempt. LangGraph resume skips this entry.
+    graph.add_node("initialize", lambda state: {"steps": 0, "tokens": 0, "seconds": 0.0,
+                                             "observations": [], "stop_reason": "", "intake": ""})
+    graph.add_edge(START, "initialize")
+    graph.add_edge("initialize", "decide")
     graph.add_conditional_edges("decide", after_decision)
     graph.add_conditional_edges("dispatch", next_action, {"decide": "decide", "finish": "finish"})
     graph.add_edge("finish", END)

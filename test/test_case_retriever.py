@@ -206,6 +206,19 @@ class CaseRetrievalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             CaseSearchReport.model_validate_json(json.dumps(report))
 
+    def test_per_issue_rank_and_empty_review(self):
+        def policy(**kwargs):
+            return ToolCall(name="select_cases", arguments={"finish": True, "reason": "完成"})
+        task = SearchTask(claim=self.claim, intake=IntakeResult(search_terms=("停工损失", "实际施工人")))
+        result = AdaptiveRetrievalAgent(self.root, "case-search", CaseRetrievalAgent(self.root),
+                                        policy, compound=True)(task)
+        report = self.context.load(result.detail_refs[0], "case-search")
+        self.assertEqual(report["issue_rankings"]["实际施工人"][0], "002")
+        self.assertEqual(report["issue_rankings"]["停工损失"][0], "001")
+        self.assertTrue(any("未完成任何" in gap for gap in result.gaps))
+        review = self.context.load(result.review_refs[0], "retrieval-review")
+        self.assertEqual(review["steps"][-1]["quality"]["reviewed_count"], 0)
+
     def test_compound_case_review(self):
         def policy(*, tools, inputs):
             self.assertEqual(set(tools), {"search_cases", "inspect_cases", "select_cases"})

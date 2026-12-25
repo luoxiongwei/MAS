@@ -74,12 +74,19 @@ class ReadIssue(Contract):
 
 
 class CompleteAnalysis(Contract):
-    assessment: Assessment | None = None
+    assessment: Assessment
+    coverage: dict[str, str] = Field(default_factory=dict, description="原目录键到已提交争点 ID 的映射，可多对一")
+    reconsider: dict[str, str] = Field(default_factory=dict, description="曾被排除后重新引用的切块 ID 及具体理由")
+    deferred: dict[str, str] = Field(default_factory=dict, description="未纳入分析的原目录键及具体原因")
     gaps: tuple[str, ...] = ()
 
 
 class AnalysisProgress(Contract):
     steps: int = 0
+    focus: str | None = None
+    repair_until: int = 0
+    recheck_id: str | None = None
+    coverage: dict[str, str] = Field(default_factory=dict)
     issues: dict[str, IssueAnalysis] = Field(default_factory=dict)
     stale_issues: tuple[str, ...] = ()
     questions: tuple[IssueQuestion, ...] = ()
@@ -100,6 +107,7 @@ class AnalysisAgent:
     data_dir: Path
     policy: AnalysisPolicy
     max_steps: int = 36
+    repair_steps: int = 6
     questions_per_issue: int = 3
     searches_per_issue: int = 3
     max_questions: int = 6
@@ -131,15 +139,27 @@ class AnalysisAgent:
                 if any(page.get("ref") not in evidence or
                        page.get("text", "") not in evidence[page["ref"]].text for page in pages):
                     observations[index] = {"tool": item["tool"], "error": "材料版本已更新，请重新读取。"}
-        if task.report_recheck and task.report_recheck.issue_id in issues and progress.steps < self.max_steps:
+        focus = progress.focus
+        coverage = {k: v for k, v in progress.coverage.items() if k in catalog}
+        deferred = {}
+        reconsider = {}
+        exclusions = {sid: set(block["excluded_for"]) for card in case_guide
+                      for sid, block in card["blocks"].items() if block.get("excluded_for")}
+        repair_until = progress.repair_until
+        recheck_id = progress.recheck_id
+        if task.report_recheck:
+            recheck_id = task.report_recheck.issue_id
+            repair_until = progress.steps + self.repair_steps
             stale.add(task.report_recheck.issue_id)
             observations.append({"tool": "report_recheck", "result": task.report_recheck.model_dump(mode="json")})
         questions = list(progress.questions)
         requests = list(progress.requests)
         steps = progress.steps
+        limit = repair_until or self.max_steps
 
         def persist():
-            return AnalysisProgress(steps=steps, issues=issues, stale_issues=tuple(sorted(stale)),
+            return AnalysisProgress(steps=steps, issues=issues, focus=focus, coverage=coverage,
+                                    recheck_id=recheck_id, repair_until=repair_until, stale_issues=tuple(sorted(stale)),
                                     observations=tuple(observations[-12:]), questions=tuple(questions),
                                     requests=tuple(requests)).model_dump_json()
 
@@ -155,17 +175,22 @@ class AnalysisAgent:
                 exported.append(item)
                 for ref in issue_citations(issue):
                     cited[ref.ref] = evidence[ref.ref].model_dump(mode="json", exclude={"text"})
+            missing = [name for name in catalog if coverage.get(name) not in issues
+                       or coverage[name] in stale]
             warnings = tuple(dict.fromkeys((*gaps, *extra,
+                *(f"争点「{name}」未覆盖，{deferred.get(name, '未提交判断')}" for name in missing),
+                *((f"生成端退回的争点「{recheck_id}」未完成复核。",) if recheck_id and not assessment else ()),
                 *(gap for issue in findings for gap in issue.evidence_gaps),
                 *(gap for issue in findings for exception in issue.exceptions for gap in exception.missing_evidence),
                 *(f"争点「{key}」尚待重新核查。" for key in sorted(stale)),
                 *(("尚无经校验的争点分析。",) if not findings else ()))))
             ref = context.save("analysis", {
-                "assessment": assessment, "revision_id": claim.revision_id, "issues": exported, "sources": cited,
+                "assessment": assessment, "reconsider": reconsider, "coverage": coverage, "deferred": deferred,
+                "uncovered": missing, "recheck_pending": recheck_id if not assessment else None, "revision_id": claim.revision_id, "issues": exported, "sources": cited,
                 "replies": [reply.model_dump(mode="json") for reply in task.search.replies],
                 "unresolved_issue_ids": sorted(stale), "gaps": warnings,
             })
-            return AnalysisResult(analysis_ref=ref, gaps=warnings), persist()
+            return AnalysisResult(analysis_ref=ref, gaps=warnings, incomplete=assessment is None), persist()
 
         def list_evidence(_context, args):
             query = args.query.casefold()
@@ -194,6 +219,9 @@ class AnalysisAgent:
         def submit_issue(_context, issue):
             validate_issue(issue, evidence)
             issues[issue.issue_id] = issue
+            for name in catalog:
+                if name in (issue.issue_id, issue.title):
+                    coverage[name] = issue.issue_id
             stale.discard(issue.issue_id)
             return {"accepted": issue.issue_id}
 
@@ -265,31 +293,52 @@ class AnalysisAgent:
             "initial_issues": task.search.intake.search_terms,
             "initial_material": [evidence_page(ref, row, limit=600) for ref, row in evidence.items()
                                  if row.kind in {"statement", "matter", "answer"}][:25],
-            "retrieval": {"cases": search_summary(task.cases), "clauses": search_summary(task.clauses)},
+            "retrieval": {"cases": search_summary(task.cases, context), "clauses": search_summary(task.clauses, context)},
             "follow_up_results": [{"request": row.request.model_dump(mode="json"), "result": search_summary(row.result)}
                                   for row in task.retrieval_history],
             "replies": [reply.model_dump(mode="json") for reply in task.search.replies],
         }
-        while steps < self.max_steps:
+        while steps < limit:
             steps += 1
             payload = {**inputs, "right_catalog": right_catalog(issues.values()), "submitted_issues": [issue.model_dump(mode="json") for issue in issues.values()],
                        "stale_issues": sorted(stale), "observations": observations[-12:],
-                       "remaining_steps": self.max_steps - steps}
+                       "coverage": coverage, "focus": focus,
+                       "remaining_steps": limit - steps}
             try:
                 action: ToolCall = self.policy(tools=tools, inputs=analysis_view(payload))
             except AnalysisPolicyError as error:
                 return finish((str(error),))
             try:
+                if action.name not in tools:
+                    raise ToolFailure("tool_not_allowed", "本轮未开放该工具。")
                 result = registry.invoke(action.name, action.arguments, context)
+                if action.name == "focus_issue":
+                    focus = result["issue_id"]
                 if action.name == "complete_analysis":
                     if not issues or stale:
                         raise ToolFailure("incomplete_analysis", "先提交争点分析，未解决争点可以提交条件判断及缺口。")
+                    proposed = {**coverage, **result["coverage"]}
+                    skipped = result["deferred"]
+                    if (set(proposed) & set(skipped) or (proposed.keys() | skipped.keys()) - catalog.keys()
+                            or any(k not in issues for k in proposed.values())
+                            or any(not reason.strip() for reason in skipped.values())):
+                        raise ToolFailure("invalid_coverage", "请用目录原名映射到已提交 ID 或说明暂缓原因，不能重复。")
+                    missing = catalog.keys() - proposed.keys() - skipped.keys()
+                    if missing:
+                        raise ToolFailure("incomplete_coverage", "尚未说明去向：" + "、".join(sorted(missing)))
+                    for name, issue_id in proposed.items():
+                        for cite in issue_citations(issues[issue_id]):
+                            sid = evidence[cite.ref].locator.get("slice_id")
+                            if name in exclusions.get(sid, ()) and not result["reconsider"].get(sid, "").strip():
+                                raise ToolFailure("excluded_slice", f"{name} 已排除 {sid}，请移除或说明重新采用的理由。")
                     assessment = result.get("assessment")
-                    if assessment:
-                        try:
-                            Assessment.model_validate_json(json.dumps(assessment)).check(right_catalog(issues.values()))
-                        except ValueError as error:
-                            raise ToolFailure("invalid_paths", str(error)) from error
+                    try:
+                        Assessment.model_validate_json(json.dumps(assessment)).check(right_catalog(issues.values()))
+                    except ValueError as error:
+                        raise ToolFailure("invalid_paths", str(error)) from error
+                    coverage.update(proposed)
+                    deferred.update(skipped)
+                    reconsider.update(result["reconsider"])
                     return finish(tuple(result["gaps"]), assessment)
             except ToolFailure as error:
                 failure = {"tool": action.name, "error": error.code, "message": str(error)}
@@ -316,9 +365,18 @@ def evidence_page(ref, row, offset=0, limit=2600):
             "next_offset": offset + limit if offset + limit < len(row.text) else None}
 
 
-def search_summary(result: SearchResult):
-    return {"status": result.status, "source_count": len(result.source_refs),
-            "library_version": result.library_version, "gaps": result.gaps[:12]}
+def search_summary(result: SearchResult, context=None):
+    summary = {"status": result.status, "source_count": len(result.source_refs),
+               "library_version": result.library_version, "gaps": result.gaps[:12]}
+    if context and result.review_refs:
+        try:
+            audit = context.load(result.review_refs[-1], "retrieval-review")
+            quality = audit["steps"][-1]["quality"]
+            summary["last_review"] = {"reviewed_count": quality["reviewed_count"],
+                                      "unchecked_issues": quality["unchecked_issues"]}
+        except (KeyError, IndexError, TypeError, ValueError, OSError, ToolFailure):
+            summary["last_review"] = {"status": "复核记录不可核验，请按原文确认。"}
+    return summary
 
 
 def issue_citations(issue: IssueAnalysis):
