@@ -31,8 +31,15 @@ def clause_rows(report, pool):
             if "attachment" in (c["contract_part"], c["section_kind"]):
                 continue
             key = issue["issue"], c["clause_id"]
-            ranks = {q: pool["ranks"][q][cid] for q in issue["queries"]
-                     for cid in row["hit"]["child_ids"] if cid in pool.get("ranks", {}).get(q, {})}
+            ranks = {}
+            for q in issue["queries"]:
+                channel = pool.get("ranks", {}).get(q, {})
+                children = [cid for cid in row["hit"]["child_ids"] if cid in channel]
+                if children:
+                    # Keep one child's entire trajectory, never combine ranks of siblings.
+                    cid = min(children, key=lambda c: tuple(channel[c].get(k, math.inf)
+                              for k in ("final", "fused", "dense", "bm25")))
+                    ranks[q] = {"child": cid, **channel[cid]}
             yield dict(issue=key[0], ref=key[1], number=c["number"], part=c["contract_part"],
                        title=c["path"][-1] if c["path"] else c["number"], pool_rank=rank,
                        matched=row["evidence_queries"], ranks=ranks,

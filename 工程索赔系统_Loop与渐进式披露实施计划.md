@@ -72,3 +72,14 @@ $env:MAS_CONTEXT = 'contract,cases,analysis,report,repair'
 .venv/Scripts/python.exe -B -m claims_workflow.workflow.context_replay .intake-data/mas5-1215-new
 Remove-Item Env:MAS_CONTEXT
 ```
+
+## 双源复核、检索诊断与按需展开
+
+DeepSeek 检索策略默认使用复合工具。设置 `MAS_RETRIEVAL=legacy` 可恢复旧复核流程。自定义策略可显式传入 `compound=True`。只有交付已合并且候选目录可用的检索才进入新回路。目录加载失败时保留初检并提示缺口。
+
+- 每侧提供 search、inspect、select 三类操作。补查须说明争点和缺失条件，最多两次。按争点一次读四项，每页 1800 字符。每批最多处置六项，原文引句必须来自已读页。合同最多十轮，案例最多十二轮。未经改动的初检结果可以沿用，不能一概认定为已核读。
+- 合同允许调整直接依据、支持依据、反向限制和排除项。保留既有条款上限。案例可查看概要、总结、启示及案内字段，必须读事件才可据此选择，并注明类案差异。仅改变推荐指引，仍向分析交付完整切片。
+- 检查 SearchResult.review_refs 对应的 retrieval-review。decisions 记录动作、引句、理由和变更结果，steps 最后一项的 quality.coverage 按争点统计数量，quality.candidates 记录排位、处置和交付。合同各查询保留同一个最优子块的各阶段名次。案例 case_rank 是争点候选顺序，跨次合并后按首次出现排列。目录背景项未命中时分数可空。旧索引回放缺失的名次不补造。
+- 用 claims_workflow.tools.retrieval_quality.evaluate(ranked, grades, k) 离线评分。按争点分别标注条款、案例和案内切块，0 无关、1 仅背景、2 有支持价值、3 直接相关。有重要限制作用的反面材料也可高度相关。独立标注应覆盖相关全集，若只标注候选池则召回率只在池内成立。前 k 项有未标注项会拒绝评分。返回 P@k、R@k、Hit@k、首命中倒数排名及 nDCG@k。固定 k 为精确率分母。不要用重排分代替人工标签。
+- 可选设置 `MAS_CONTEXT=front,contract,cases,analysis,report,repair`。前台分块完成后收起原文预览和内部引用。分析用 focus_issue 的目录键聚焦，用 * 恢复，批读时保留有效证据并回报无效引用。生成复核可用 inspect_analysis 展开一次指定争点及引文，下一轮后收起。关闭用 `MAS_CONTEXT=off`。新检索回路自带候选分页，切换上下文开关不会切换检索策略。
+- 预算比较要同时计入工具定义、反馈、补查次数和总轮数。批量复核的模型输出上限放宽至至少 1400 tokens，尚不能断言实际节费。真实索引和脚本回放用于验证数据通路，另需独立标注及自主决策测试。

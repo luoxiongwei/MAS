@@ -219,6 +219,7 @@ class CaseRetrievalTests(unittest.TestCase):
         task = SearchTask(claim=self.claim, intake=self.intake)
         result = AdaptiveRetrievalAgent(self.root, "case-search", CaseRetrievalAgent(self.root),
                                         policy, compound=True)(task)
+        self.assertTrue(result.case_delivery_consolidated)
         review = self.context.load(result.review_refs[0], "retrieval-review")
         self.assertEqual(len(review["decisions"]), 2)
         self.assertTrue(any(c["outcome"] == "excluded" for c in review["steps"][-1]["quality"]["candidates"]))

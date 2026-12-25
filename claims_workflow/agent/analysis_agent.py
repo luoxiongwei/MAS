@@ -65,6 +65,7 @@ class BatchRead(Contract):
 
 
 class EvidenceBatch(Contract):
+    unavailable: tuple[str, ...] = ()
     items: tuple[EvidencePage, ...]
 
 
@@ -183,8 +184,12 @@ class AnalysisAgent:
             return evidence_page(args.ref, row, args.offset)
 
         def read_batch(ctx, args):
-            return {"items": tuple(read_evidence(ctx, ReadEvidence(ref=ref))
-                                   for ref in dict.fromkeys(args.refs))}
+            refs = list(dict.fromkeys(args.refs))
+            missing = [ref for ref in refs if ref not in evidence]
+            if len(missing) == len(refs):
+                raise ToolFailure("unknown_evidence", "引用均已失效，请重新查看证据目录。")
+            return {"items": [read_evidence(ctx, ReadEvidence(ref=ref)) for ref in refs if ref in evidence],
+                    "unavailable": missing}
 
         def submit_issue(_context, issue):
             validate_issue(issue, evidence)
@@ -227,7 +232,13 @@ class AnalysisAgent:
                 raise ToolFailure("invalid_issue", "请读取当前已提交且未失效的争点。")
             return issues[args.issue_id].model_dump(mode="json")
 
+        def focus_issue(_context, args):
+            if args.issue_id != "*" and args.issue_id not in catalog:
+                raise ToolFailure("invalid_issue", "请使用 issue_catalog 的原始键名或 *。")
+            return {"issue_id": args.issue_id}
+
         registry = ToolRegistry({
+            "focus_issue": Tool("用 issue_catalog 的键聚焦一个争点，* 恢复全案。", ReadIssue, focus_issue, ReadIssue),
             "read_issue_analysis": Tool("展开已提交的关联争点全文。", ReadIssue, read_issue, IssueAnalysis),
             "list_evidence": Tool("按来源、标题和争点查看材料目录及摘录。", ListEvidence, list_evidence, EvidenceList),
             "read_evidence_batch": Tool("批量读取同一判断需要的材料首页，最多六个引用。", BatchRead, read_batch, EvidenceBatch),
@@ -241,6 +252,7 @@ class AnalysisAgent:
         tools = registry.schemas()
         if not enabled("analysis"):
             tools.pop("read_issue_analysis")
+            tools.pop("focus_issue")
         inputs = {
             "statement": claim.statement,
             "claimant_role": claim.claimant_role,

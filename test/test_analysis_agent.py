@@ -92,7 +92,8 @@ class AnalysisTests(unittest.TestCase):
                 event = cite(refs["event"][0])
                 clause = cite(group["direct"][0]["ref"])
                 if not inputs["observations"]:
-                    return action("read_evidence_batch", refs=[event["ref"], clause["ref"], event["ref"]])
+                    return action("read_evidence_batch", refs=[event["ref"], clause["ref"], event["ref"], "invalid"])
+                self.assertEqual(inputs["observations"][-1]["result"]["unavailable"], ["invalid"])
                 pages = inputs["observations"][-1]["result"]["items"]
                 self.assertEqual([page["text"] for page in pages], [event["quote"], clause["quote"]])
                 payload = issue("handover", "施工经过", name, fact).arguments

@@ -191,7 +191,12 @@ def edit_claims(delivery, edit):
     return delivery.model_copy(update={"amounts": tuple(revised)})
 
 
+class InspectAnalysis(Contract):
+    issue_id: str
+
+
 REVIEW_TOOLS = {
+    "inspect_analysis": (InspectAnalysis, "输入争点 ID，在下一轮展开该争点的完整分析与引文，限一次。"),
     "edit_claims": (EditClaims, "按已有项目 ID 编排索赔项目，润色标题和原因，合并同路径同口径的重复项目。"),
     "finish_report": (FinishReport, "交付目前有用的项目和条件建议。"),
     "revise_actions": (ReviseActions, "针对一个现有争点局部改写行动策略。"),
@@ -257,10 +262,12 @@ class ReportGenerator:
         decisions = []
         recheck = None
         used = set()
-        for _ in range(3):
+        expanded = None
+        for turn in range(3 + int(enabled("report"))):
             tools = {name: {"description": description, "parameters": schema.model_json_schema()}
                      for name, (schema, description) in REVIEW_TOOLS.items()
-                     if name not in used and (name != "revise_actions" or report.actions)
+                     if (name != "inspect_analysis" or (enabled("report") and turn < 3))
+                     and name not in used and (name != "revise_actions" or report.actions)
                      and (name != "edit_claims" or delivery.amounts)
                      and (name != "request_analysis_recheck" or task.allow_recheck)}
             try:
@@ -270,7 +277,9 @@ class ReportGenerator:
                     "assessment": report.assessment.model_dump(mode="json") if report.assessment else None,
                     "draft": delivery.model_dump(mode="json"),
                     "decisions": decisions,
+                    **({"expanded_issue": expanded} if expanded else {}),
                 })
+                expanded = None
                 if call.name not in tools:
                     raise ValueError("unsupported report action")
                 if call.name == "finish_report":
@@ -287,6 +296,12 @@ class ReportGenerator:
                             "validation_issues": (*delivery.validation_issues, *warnings)})
                 else:
                     decision = REVIEW_TOOLS[call.name][0].model_validate_json(json.dumps(call.arguments, ensure_ascii=False))
+                if isinstance(decision, InspectAnalysis):
+                    used.add(call.name)
+                    issue = next((i for i in report.issues if i.issue_id == decision.issue_id), None)
+                    expanded = issue.model_dump(mode="json") if issue else {"error": "未知争点，请核对目录"}
+                    decisions.append({"action": call.name, "issue_id": decision.issue_id})
+                    continue
                 if isinstance(decision, (ReviseActions, ReportRecheck)) and decision.issue_id not in known:
                     raise ValueError("unknown issue")
                 if isinstance(decision, FinishReport):

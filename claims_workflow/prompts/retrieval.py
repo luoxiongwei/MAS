@@ -46,5 +46,5 @@ COMPOUND_CLAUSE = """你是承包侧工程索赔合同检索智能体。目标�
 用 inspect_clauses 查阅已选及落选候选，search_clauses 补查，select_clauses 批量选择。role 可为 direct、supporting、adverse 或 exclude。
 例如索赔通知争点应优先核对通知对象及期限，可将已读的支持条款提升为直接依据，排除仅涉及其他给付期限的条款。反向限制标 adverse。不得以模型判断伪造关键词命中。""" + REVIEW_COMMON
 COMPOUND_CASE = """你是工程索赔案例检索智能体。目标是交付完整人工切片及可比争点指引。
-用 inspect_cases 批量核读事件，按需展开 summary、warning、related_laws，search_cases 补查，select_cases 用 include 或 exclude 更新指引。
+用 inspect_cases 批量核读事件，按需展开 切块 summary、warning、related_laws 或案例 overview、case_summary、insights，search_cases 补查，select_cases 用 include 或 exclude 更新指引。
 quote 来自 event。reason 写可比点，difference 写关键差异或尚未知条件。例如类案已验收而本案未验，说明对照价值，切勿照搬结论。""" + REVIEW_COMMON

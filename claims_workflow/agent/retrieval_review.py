@@ -22,7 +22,7 @@ class Inspect(Contract):
     issue: str
     refs: tuple[str, ...] = Field(default=(), max_length=4)
     offset: int = Field(default=0, ge=0)
-    field: Literal["event", "summary", "warning", "related_laws"] = "event"
+    field: Literal["event", "summary", "warning", "related_laws", "case_summary", "insights", "overview"] = "event"
 
 
 class Decision(Contract):
@@ -41,25 +41,31 @@ class Select(Contract):
     gaps: tuple[str, ...] = Field(default=(), max_length=12)
 
 
-def case_rows(report, library):
+def case_rows(report, library, pool):
     if not library:
         return
     selected = {(issue, card["case_id"], hit["slice_id"]): hit
                 for card in report["cases"] for issue, hits in card["issues"].items() for hit in hits}
-    for pos, cid in enumerate(report["candidate_order"], 1):
+    candidates = {(issue, card["case_id"], hit["slice_id"]): hit
+                  for card in pool["cases"] for issue, hits in card["issues"].items() for hit in hits}
+    for cid in report["candidate_order"]:
         card = library.cases[cid]
         for sid, raw in card["slices"].items():
             for issue in report["issue_queries"]:
                 key = (issue, cid, sid)
-                hit = selected.get(key, {})
+                order = report["issue_candidates"].get(issue, [])
+                pos = order.index(cid) + 1 if cid in order else None
+                hit = candidates.get(key, selected.get(key, {}))
+                checked = "智能体核读" in hit.get("retrieval_basis", ())
                 yield dict(issue=issue, ref=cid+"/"+sid, case_rank=pos, title=raw["keywords"],
-                           responsibility=raw["responsibility"], score=hit.get("score"),
+                           responsibility=raw["responsibility"], score=None if checked and not hit.get("score") else hit.get("score"),
                            terms=hit.get("matched_terms", []), adverse=bool(hit.get("adverse_clues")),
-                           review="exclude" if [cid, issue, sid] in report.get("excluded_slices", []) else None,
-                           delivered="recommended" if hit else None)
+                           review="exclude" if [cid, issue, sid] in report.get("excluded_slices", [])
+                           else "include" if checked else None,
+                           delivered="recommended" if key in selected else None)
 
 
-def case_update(reader, context, report, decisions):
+def case_update(reader, context, report, decisions, rows):
     additions, excluded = [], []
     for d in decisions:
         cid, sid = d.ref.split("/", 1)
@@ -72,7 +78,8 @@ def case_update(reader, context, report, decisions):
         outcomes = claim_outcomes(raw, d.issue)
         match = {k: raw[k] for k in ("slice_id", "keywords", "responsibility", "contents")}
         basis = d.reason + "。差异：" + d.difference
-        match.update(score=0.0, basis=basis, retrieval_basis=["智能体核读"],
+        previous = rows[d.issue, d.ref]
+        match.update(score=previous["score"] or 0.0, matched_terms=previous["terms"], basis=basis, retrieval_basis=["智能体核读"],
                      claim_outcomes=outcomes, adverse_clues=[item for item in outcomes
                          if item["issue_match"] and item["direction"] == "对承包方不利"],
                      comparison=comparison_details(d.issue, raw, {"matched_terms": [], "focus_phrase": basis}))
@@ -107,7 +114,10 @@ class Review:
             if not result.case_delivery_consolidated or result.library_version != self.current.library_version:
                 raise ValueError("案例库版本变化或未合并")
             issues = list(report["issue_queries"])
-            rows = list(case_rows(report, self.library))
+            pool = self.context.load(report["candidate_ref"], "case-candidates") if report.get("candidate_ref") else report
+            if pool["library_version"] != result.library_version:
+                raise ValueError("案例候选版本变化")
+            rows = list(case_rows(report, self.library, pool))
         else:
             if not result.clause_delivery_consolidated or report["snapshot_ref"] != self.task.intake.contract_snapshot_ref:
                 raise ValueError("合同快照变化或未合并")
@@ -123,7 +133,7 @@ class Review:
     def page(self, issue, offset=0, limit=10):
         rows = [r for (i, _), r in self.rows.items() if i == issue and r["review"] != "exclude"]
         if self.cases:
-            rows.sort(key=lambda r: not r["delivered"])
+            rows.sort(key=lambda r: (not r["delivered"], r["case_rank"] or 999, -(r["score"] or 0)))
         else:
             # Surface follow-up hits before high-ranked but unrelated prior hits.
             query = self.latest_query(issue) if self.focus == issue else ""
@@ -151,7 +161,11 @@ class Review:
             if self.cases:
                 cid, sid = ref.split("/", 1)
                 raw = self.reader.invoke("read_slice", {"case_id": cid, "slice_id": sid}, self.context)
-                text = raw["contents"][action.field]["text"]
+                if action.field in ("case_summary", "insights", "overview"):
+                    field = "summary" if action.field == "case_summary" else action.field
+                    text = self.library.cases[cid].get(field) or ""
+                else:
+                    text = raw["contents"][action.field]["text"]
             else:
                 text = row["text"]
             end = action.offset + 1800
@@ -198,7 +212,7 @@ class Review:
                 valid[key] = d
         if valid:
             if self.cases:
-                result = case_update(self.reader, self.context, self.report, valid.values())
+                result = case_update(self.reader, self.context, self.report, valid.values(), self.rows)
             else:
                 task = self.task.model_copy(update={"prior_clause_detail_refs": self.current.detail_refs})
                 result = self.agent.retrieve(task, review=list(valid.values()))
@@ -233,7 +247,7 @@ class Review:
                     "history": history, "feedback": feedback, "remaining_turns": budget-turn,
                     "remaining_searches": self.searches, "gaps": self.current.gaps[:5]}
             if self.cases:
-                view["cases"] = {cid: self.library.cases[cid]["overview"] for cid in self.report["candidate_order"]}
+                view["cases"] = {cid: self.library.cases[cid]["overview"][:240] for cid in self.report["candidate_order"]}
             try:
                 call = self.agent.policy(tools=actions_for(visible), inputs=view)
             except AnalysisPolicyError as exc:

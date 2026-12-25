@@ -3,12 +3,20 @@ import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
 
-from claims_workflow.tools.context_views import analysis_view, attempt_view, report_view
+from claims_workflow.tools.context_views import intake_view, analysis_view, attempt_view, report_view
 from claims_workflow.agent.report_agent import checked_finish, repair_locations
 
 
 @patch.dict("os.environ", MAS_CONTEXT="analysis,contract,cases,report,repair")
 class ContextTests(unittest.TestCase):
+    @patch.dict("os.environ", MAS_CONTEXT="front")
+    def test_front_after_split(self):
+        rows = [{"result": {"documents": [{"preview": "raw", "id": "d"}],
+                            "facts": ["event"], "blocks": ["raw"], "ref": "internal"}}]
+        self.assertEqual(intake_view(rows, split_ready=True),
+                         [{"result": {"facts": ["event"], "documents": [{"id": "d"}]}}])
+        self.assertIn("raw", json.dumps(intake_view(rows, split_ready=False)))
+
     def test_snapshot(self):
         steps = [{"query": "a", "result": {"source_count": 2}}, {"result": {"source_count": 1}}]
         for role in ("cases", "contract"):
@@ -26,6 +34,17 @@ class ContextTests(unittest.TestCase):
         self.assertIn("old", json.dumps(data))
         with patch.dict("os.environ", MAS_CONTEXT=""):
             self.assertIs(analysis_view(data), data)
+
+    def test_focus_restore(self):
+        data = dict(issue_catalog={"a": {}, "b": {"token": "other"}},
+                    case_guide=[{"blocks": {"s": {"recommended_for": ["b"]}}}],
+                    submitted_issues=[], stale_issues=[],
+                    observations=[dict(tool="focus_issue", result={"issue_id": "a"})])
+        self.assertNotIn("other", json.dumps(analysis_view(data)))
+        self.assertFalse(analysis_view(data)["case_guide"][0]["blocks"])
+        data["observations"].append(dict(tool="focus_issue", result={"issue_id": "*"}))
+        self.assertEqual(analysis_view(data)["case_guide"], data["case_guide"])
+        self.assertIn("other", json.dumps(analysis_view(data)))
 
     def test_report(self):
         data = dict(issues=[dict(decision_notes=[{"ref": "id", "quote": "text"}])])

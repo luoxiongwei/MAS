@@ -1,5 +1,6 @@
 import json
 import unittest
+from claims_workflow.tools.context_views import enabled
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -166,11 +167,18 @@ class ReportTests(unittest.TestCase):
             def review(*, tools, inputs):
                 self.assertNotIn("request_analysis_recheck", tools)
                 self.assertEqual(inputs["draft"]["options"][0]["name"], "逾期付款利息")
-                if len(inputs["decisions"]) == 1:
+                if "inspect_analysis" in tools:
+                    return ToolCall(name="inspect_analysis", arguments={"issue_id": "payment"})
+                edits = [d for d in inputs["decisions"] if d["action"] != "inspect_analysis"]
+                if enabled("report") and not edits:
+                    self.assertEqual(inputs["expanded_issue"]["issue_id"], "payment")
+                else:
+                    self.assertNotIn("expanded_issue", inputs)
+                if len(edits) == 1:
                     amount = inputs["draft"]["amounts"][0]
                     return ToolCall(name="edit_claims", arguments={"groups": [{"ids": [amount["item_id"]],
                                     "name": amount["name"], "reason": "审定后到期未付的进度款。"}]})
-                if inputs["decisions"]:
+                if edits:
                     return ToolCall(name="finish_report", arguments={"reason": "已补充行动建议",
                         "sections": [{"title": "审定价款争议", "reason": "审定后到期未付的进度款。",
                                       "ids": [inputs["draft"]["amounts"][0]["item_id"]]}]})
@@ -202,6 +210,7 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn("计算方式", content)
             self.assertIn("可进一步核查的备选项目", content)
             self.assertIn("逾期付款利息", content)
-            self.assertEqual([x["action"] for x in report["review_decisions"]], ["revise_actions", "edit_claims", "finish_report"])
+            self.assertEqual([x["action"] for x in report["review_decisions"]],
+                             (["inspect_analysis"] if enabled("report") else []) + ["revise_actions", "edit_claims", "finish_report"])
             self.assertFalse(draft.dispute_ref)
             self.assertFalse(any("减损策略" in issue for issue in draft.delivery_issues))

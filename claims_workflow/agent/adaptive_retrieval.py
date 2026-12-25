@@ -499,4 +499,5 @@ class AdaptiveRetrievalAgent:
                             source_refs=tuple(dict.fromkeys(ref for row in results for ref in row.source_refs)),
                             detail_refs=tuple(dict.fromkeys(ref for row in results for ref in row.detail_refs)),
                             gaps=(*gaps, gap) if gap else gaps, library_version=initial.library_version,
-                            review_refs=(review,), clause_delivery_consolidated=initial.clause_delivery_consolidated)
+                            review_refs=(review,), case_delivery_consolidated=initial.case_delivery_consolidated,
+                            clause_delivery_consolidated=initial.clause_delivery_consolidated)

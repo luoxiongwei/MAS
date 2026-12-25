@@ -10,6 +10,22 @@ def enabled(stage):
     return stage in stages
 
 
+def intake_view(rows, *, split_ready):
+    if not enabled("front") or not split_ready:
+        return rows
+    output = []
+    for row in rows:
+        if "result" not in row:
+            output.append(row)
+            continue
+        result = {k: v for k, v in row["result"].items() if k not in {"blocks", "ref", "chunks_ref"}}
+        if "documents" in result:
+            result["documents"] = [{k: v for k, v in doc.items() if k != "preview"}
+                                   for doc in result["documents"]]
+        output.append({**row, "result": result})
+    return output
+
+
 def attempt_view(steps, stage, consolidated):
     if not consolidated or len(steps) < 2 or not enabled(stage):
         return steps
@@ -43,6 +59,16 @@ def analysis_view(payload):
     views = [{"issue_id": i["issue_id"], "title": i["title"], "status": "待重新核验"}
              if i["issue_id"] in stale else issue_view(i) for i in payload["submitted_issues"]]
     obs = payload["observations"]
+    focus = next((x["result"]["issue_id"] for x in reversed(obs)
+                  if x["tool"] == "focus_issue" and "result" in x), None)
+    catalog = payload.get("issue_catalog", {})
+    if focus in catalog:
+        guide = [{**card, "blocks": {sid: block for sid, block in card["blocks"].items()
+                                     if focus in block["recommended_for"]}}
+                 for card in payload["case_guide"]]
+        payload = {**payload, "focus": focus, "case_guide": guide,
+                   "issue_catalog": {key: group if key == focus else {"collapsed": True}
+                                     for key, group in catalog.items()}}
     history = []
     for item in obs[:-2]:
         result = item.get("result", {})
@@ -55,7 +81,7 @@ def analysis_view(payload):
             history.append(item)
     return {**payload, "submitted_issues": views, "observations": [{k: v for k, v in row.items() if k != "arguments_digest"}
                                                        for row in history + obs[-2:]],
-            "context_note": "已提交争点为摘要。按需用 read_issue_analysis 展开，旧阅读记录不可作为当前引文，请核对最新证据。全案完成前核对关联争点和相反证据。"}
+            "context_note": "已提交争点为摘要。按需用 read_issue_analysis 展开，旧阅读记录不可作为当前引文，请核对最新证据。聚焦时仅展示对应推荐切块，使用 focus_issue 输入 * 恢复全案，完成前核对关联争点和相反证据。"}
 
 
 def report_view(payload, review=False):

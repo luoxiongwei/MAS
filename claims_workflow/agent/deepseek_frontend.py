@@ -1,7 +1,7 @@
 import json
 
 import httpx
-from claims_workflow.tools.context_views import measured
+from claims_workflow.tools.context_views import intake_view, measured
 from pydantic import Field, ValidationError
 
 from claims_workflow.prompts.frontend import INSTRUCTIONS
@@ -79,6 +79,8 @@ class DeepSeekFrontendPolicy:
                     for doc in item["result"]["documents"]
                 ]
             public_observations.append(observation)
+        public_observations = intake_view(public_observations,
+                                          split_ready="split_clauses" in successful and not cleanup_pending)
         payload = {"statement": claim.statement, "claimant_role": claim.claimant_role,
                    "document_ids": list(aliases), "observations": public_observations,
                    "user_identified_contracts": [ids[doc] for doc in self.contract_ids if doc in ids]}

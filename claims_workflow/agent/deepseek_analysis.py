@@ -29,11 +29,12 @@ class DeepSeekAnalysisPolicy:
         prompt = (COMPOUND_CASE if "select_cases" in tools else COMPOUND_CLAUSE
                   if "select_clauses" in tools else self.instructions)
         request = build_analysis_request(tools=tools, inputs=inputs, instructions=prompt)
+        limit = max(1400, self.max_tokens) if {"select_cases", "select_clauses"} & tools.keys() else self.max_tokens
         for attempt in range(2):
             try:
                 response = self.client.post(
                     ENDPOINT, headers={"Authorization": f"Bearer {self.api_key}"},
-                    json=measured({"model": self.model, "thinking": {"type": "disabled"}, "max_tokens": self.max_tokens, **request}),
+                    json=measured({"model": self.model, "thinking": {"type": "disabled"}, "max_tokens": limit, **request}),
                     timeout=40, follow_redirects=False,
                 )
                 response.raise_for_status()
