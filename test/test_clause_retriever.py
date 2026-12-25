@@ -124,6 +124,31 @@ class ClauseRetrieverTests(unittest.TestCase):
         self.assertEqual(sparse.texts, ["停 工", "通 知"])
         self.assertEqual(rows, [["event", "event_secondary"], ["obligation"]])
 
+    def test_compound_inspection_guard_and_audit(self):
+        from claims_workflow.agent.adaptive_retrieval import AdaptiveRetrievalAgent
+        from claims_workflow.agent.frontend_react import ToolCall
+        event = next(item["id"] for item in self.pack["children"] if item["number"] == "12.1")
+        agent = ClauseRetrievalAgent(self.root, lambda task, manifest, text: [[event] for _ in text])
+        calls = []
+        def policy(*, tools, inputs):
+            self.assertEqual(set(tools), {"search_clauses", "inspect_clauses", "select_clauses"})
+            calls.append(inputs)
+            page = inputs["pages"][0]
+            ref = page["items"][0]["ref"]
+            if len(calls) == 2:
+                self.assertTrue(inputs["feedback"]["errors"])
+                return ToolCall(name="inspect_clauses", arguments=dict(issue=page["issue"], refs=[ref, "unknown"]))
+            quote = "伪造" if len(calls) == 1 else inputs["feedback"][0]["text"][:12]
+            return ToolCall(name="select_clauses", arguments=dict(reason="复核", finish=True, decisions=[
+                dict(issue=page["issue"], ref=ref, role="adverse", quote=quote, reason="核实书面通知义务")]))
+        output = AdaptiveRetrievalAgent(self.root, "clause-search", agent, policy, compound=True)(self.task())
+        self.assertEqual(len(calls), 3)
+        review = self.context.load(output.review_refs[0], "retrieval-review")
+        row = review["steps"][-1]["quality"]["candidates"][0]
+        self.assertEqual(row["review"], "adverse")
+        self.assertTrue(row["ranks"])
+        self.assertEqual(row["delivered"], "supporting")
+
     def test_clause_review_survives_another_recall(self):
         from claims_workflow.agent.adaptive_retrieval import AdaptiveRetrievalAgent
         from claims_workflow.agent.frontend_react import ToolCall

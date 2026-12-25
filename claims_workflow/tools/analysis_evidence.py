@@ -187,7 +187,7 @@ def collect_evidence(task: AnalysisTask, context: ToolContext, *, issue_catalog=
                 clause = by_id[key]
                 group[hit.get("relevance", "supporting")].append({
                     "ref": clause_refs[key], "part": clause.get("contract_part"), "number": clause["number"],
-                    "title": (clause["path"] or [""])[-1]})
+                    "title": ("【反向限制】" if hit.get("adverse") else "") + (clause["path"] or [""])[-1]})
         documents = {row["clause_id"]: row["document_name"] for row in report["clauses"]}
         for node_id, (node, parent, node_issues) in nodes.items():
             path = " / ".join(node["path"])

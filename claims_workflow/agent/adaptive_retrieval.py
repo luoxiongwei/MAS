@@ -150,7 +150,8 @@ def search_summary(kind, result, context):
 
 
 class AdaptiveRetrievalAgent:
-    def __init__(self, data_dir, kind, retrieve, policy):
+    def __init__(self, data_dir, kind, retrieve, policy, *, compound=None):
+        self.compound = compound if compound is not None else getattr(policy, "compound", False)
         self.data_dir = data_dir
         self.kind = kind
         self.retrieve = retrieve
@@ -162,6 +163,13 @@ class AdaptiveRetrievalAgent:
             return initial
         claim = task.claim
         context = ToolContext(claim, self.data_dir, self.data_dir / UUID(claim.matter_id).hex / "artifacts")
+        if self.compound and (initial.clause_delivery_consolidated or initial.case_delivery_consolidated):
+            from .retrieval_review import Review
+            try:
+                session = Review(self, task, initial, context)
+            except (KeyError, ValueError, OSError, ToolFailure, IndexError):
+                return self.finish(context, [initial], [], [], "候选目录加载失败，保留初检结果。")
+            return session.run()
         if self.kind == "clause-search":
             return self.review_clauses(task, initial, context)
         if initial.case_delivery_consolidated:

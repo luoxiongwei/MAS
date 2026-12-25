@@ -206,6 +206,23 @@ class CaseRetrievalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             CaseSearchReport.model_validate_json(json.dumps(report))
 
+    def test_compound_case_review(self):
+        def policy(*, tools, inputs):
+            self.assertEqual(set(tools), {"search_cases", "inspect_cases", "select_cases"})
+            page = inputs["pages"][0]
+            ref = page["items"][0]["ref"]
+            if not inputs["history"]:
+                return ToolCall(name="inspect_cases", arguments=dict(issue=page["issue"], refs=[ref]))
+            return ToolCall(name="select_cases", arguments=dict(finish=True, reason="比较", decisions=[
+                dict(issue=page["issue"], ref=ref, role="exclude", quote=inputs["feedback"][0]["text"][:12],
+                     reason="核对事实存在差异", difference="施工阶段不同")]))
+        task = SearchTask(claim=self.claim, intake=self.intake)
+        result = AdaptiveRetrievalAgent(self.root, "case-search", CaseRetrievalAgent(self.root),
+                                        policy, compound=True)(task)
+        review = self.context.load(result.review_refs[0], "retrieval-review")
+        self.assertEqual(len(review["decisions"]), 2)
+        self.assertTrue(any(c["outcome"] == "excluded" for c in review["steps"][-1]["quality"]["candidates"]))
+
     def test_directory_can_recover_a_slice_outside_keyword_matches(self):
         path = self.base / self.version[:24] / "library.json"
         library = json.loads(path.read_text(encoding="utf8"))

@@ -129,7 +129,7 @@ def apply_reviews(deliveries, reviews):
                 hit = candidate.hit.model_copy(update={"relevance": "direct"})
                 candidate = DeliveryCandidate(candidate.clause, hit, candidate.evidence_queries)
             if decision in ("supporting", "adverse"):
-                hit = candidate.hit.model_copy(update={"relevance": "supporting"})
+                hit = candidate.hit.model_copy(update={"relevance": "supporting", "adverse": decision == "adverse"})
                 candidate = DeliveryCandidate(candidate.clause, hit, ())
             kept.append(candidate)
         def priority(row):
@@ -430,9 +430,10 @@ class ClauseRetrievalAgent:
             except (KeyError, TypeError, OSError, ValueError, ToolFailure):
                 return SearchResult(status="unavailable", gaps=("原合同候选不可读或快照不一致，保留原交付。",))
         deliveries = combine_candidates([*prior, *deliveries])
-        if review:
-            for item in review if isinstance(review, list) else [review]:
-                reviews[item.issue, item.clause_id] = item.decision
+        if isinstance(review, list):
+            reviews.update({(d.issue, d.ref): d.role for d in review})
+        elif review:
+            reviews[review.issue, review.clause_id] = review.decision
         candidate_ref = context.save("clause-candidates", {
             "ranks": audit_ranks,
             "reviews": [[i, c, d] for (i, c), d in reviews.items()],

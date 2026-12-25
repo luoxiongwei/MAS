@@ -58,6 +58,7 @@ class IssueHit(Contract):
     methods: tuple[str, ...]
     child_ids: tuple[str, ...] = ()
     categories: tuple[str, ...] = ()
+    adverse: bool = False
     relevance: Literal["direct", "supporting"] = "supporting"
     evidence: tuple[ClauseEvidence, ...] = ()
     contexts: tuple[ClauseContext, ...] = ()

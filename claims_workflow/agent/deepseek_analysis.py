@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import os
 from claims_workflow.tools.context_views import measured
 
 from claims_workflow.prompts.analysis import INSTRUCTIONS
@@ -19,11 +20,15 @@ class DeepSeekAnalysisPolicy:
         self.client = client
         self.api_key = api_key.strip()
         self.model = model
+        self.compound = os.getenv("MAS_RETRIEVAL", "compound") == "compound"
         self.instructions = instructions
         self.max_tokens = max_tokens
 
     def __call__(self, *, tools: dict, inputs: dict) -> ToolCall:
-        request = build_analysis_request(tools=tools, inputs=inputs, instructions=self.instructions)
+        from claims_workflow.prompts.retrieval import COMPOUND_CASE, COMPOUND_CLAUSE
+        prompt = (COMPOUND_CASE if "select_cases" in tools else COMPOUND_CLAUSE
+                  if "select_clauses" in tools else self.instructions)
+        request = build_analysis_request(tools=tools, inputs=inputs, instructions=prompt)
         for attempt in range(2):
             try:
                 response = self.client.post(
