@@ -89,6 +89,7 @@ class AnalysisProgress(Contract):
     coverage: dict[str, str] = Field(default_factory=dict)
     issues: dict[str, IssueAnalysis] = Field(default_factory=dict)
     stale_issues: tuple[str, ...] = ()
+    refreshed: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     questions: tuple[IssueQuestion, ...] = ()
     requests: tuple[RetrievalRequest, ...] = ()
     observations: tuple[dict, ...] = ()
@@ -123,6 +124,17 @@ class AnalysisAgent:
         evidence, gaps = collect_evidence(task, context, issue_catalog=catalog, case_guide=case_guide)
         issues = dict(progress.issues)
         stale = set(progress.stale_issues)
+        # An event may be resolved by a differently named issue, but only after new evidence.
+        refreshed = {key: set(ids) for key, ids in progress.refreshed.items()}
+
+        event_names = {row["event_id"]: name for name, row in catalog.items() if row.get("event_id")}
+
+        def invalidate(key):
+            key = event_names.get(key, key)
+            stale.add(key)
+            refreshed[key] = set()
+            if key in progress.coverage:
+                stale.add(progress.coverage[key])
         for key, issue in issues.items():
             try:
                 validate_issue(issue, evidence)
@@ -158,7 +170,7 @@ class AnalysisAgent:
         limit = repair_until or self.max_steps
 
         def persist():
-            return AnalysisProgress(steps=steps, issues=issues, focus=focus, coverage=coverage,
+            return AnalysisProgress(refreshed={k: tuple(sorted(v)) for k,v in refreshed.items()}, steps=steps, issues=issues, focus=focus, coverage=coverage,
                                     recheck_id=recheck_id, repair_until=repair_until, stale_issues=tuple(sorted(stale)),
                                     observations=tuple(observations[-12:]), questions=tuple(questions),
                                     requests=tuple(requests)).model_dump_json()
@@ -185,6 +197,8 @@ class AnalysisAgent:
                 *(f"争点「{key}」尚待重新核查。" for key in sorted(stale)),
                 *(("尚无经校验的争点分析。",) if not findings else ()))))
             ref = context.save("analysis", {
+                "event_issues": {row["event_id"]: coverage[name] for name, row in catalog.items()
+                                 if row.get("event_id") and name in coverage and name not in missing},
                 "assessment": assessment, "reconsider": reconsider, "coverage": coverage, "deferred": deferred,
                 "uncovered": missing, "recheck_pending": recheck_id if not assessment else None, "revision_id": claim.revision_id, "issues": exported, "sources": cited,
                 "replies": [reply.model_dump(mode="json") for reply in task.search.replies],
@@ -222,7 +236,10 @@ class AnalysisAgent:
             for name in catalog:
                 if name in (issue.issue_id, issue.title):
                     coverage[name] = issue.issue_id
+            for ids in refreshed.values():
+                ids.add(issue.issue_id)
             stale.discard(issue.issue_id)
+            refreshed.pop(issue.issue_id, None)
             return {"accepted": issue.issue_id}
 
         def ask_user(_context, question):
@@ -232,7 +249,7 @@ class AnalysisAgent:
             if any(item.text.strip() == question.text.strip() for item in prior):
                 raise ToolFailure("duplicate_question", "此前已询问同一问题，请使用已获得的答复。")
             questions.append(question)
-            stale.add(question.issue_id)
+            invalidate(question.issue_id)
             return PendingQuestion(question_id=uuid4().hex, revision_id=claim.revision_id,
                                    **question.model_dump()).model_dump(mode="json")
 
@@ -252,7 +269,7 @@ class AnalysisAgent:
             if any(item.target == request.target and item.query.strip() == request.query.strip() for item in prior):
                 raise ToolFailure("duplicate_search", "已执行同一争点的相同检索，请改用更具体的检索条件。")
             requests.append(request)
-            stale.add(request.issue_id)
+            invalidate(request.issue_id)
             return request.model_dump(mode="json")
 
         def read_issue(_context, args):
@@ -300,7 +317,7 @@ class AnalysisAgent:
         }
         while steps < limit:
             steps += 1
-            payload = {**inputs, "right_catalog": right_catalog(issues.values()), "submitted_issues": [issue.model_dump(mode="json") for issue in issues.values()],
+            payload = {**inputs, "right_catalog": right_catalog(i for key, i in issues.items() if key not in stale), "submitted_issues": [issue.model_dump(mode="json") for issue in issues.values()],
                        "stale_issues": sorted(stale), "observations": observations[-12:],
                        "coverage": coverage, "focus": focus,
                        "remaining_steps": limit - steps}
@@ -315,11 +332,18 @@ class AnalysisAgent:
                 if action.name == "focus_issue":
                     focus = result["issue_id"]
                 if action.name == "complete_analysis":
-                    if not issues or stale:
-                        raise ToolFailure("incomplete_analysis", "先提交争点分析，未解决争点可以提交条件判断及缺口。")
-                    proposed = {**coverage, **result["coverage"]}
-                    skipped = result["deferred"]
-                    if (set(proposed) & set(skipped) or (proposed.keys() | skipped.keys()) - catalog.keys()
+                    supplied = {event_names.get(k, k): v for k, v in result["coverage"].items()}
+                    if len(supplied) != len(result["coverage"]):
+                        raise ToolFailure("invalid_coverage", "同一事件请只使用事件 ID 或名称之一。")
+                    proposed = {**coverage, **supplied}
+                    resolved = {k for k in stale if k not in issues and k in catalog
+                                and proposed.get(k) in refreshed.get(k, set())}
+                    remaining = stale - resolved
+                    if not issues or remaining:
+                        raise ToolFailure("incomplete_analysis", "尚待重新提交或关联新判断：" +
+                                          ("、".join(sorted(remaining)) or "无有效争点"))
+                    skipped = {event_names.get(k, k): v for k, v in result["deferred"].items()}
+                    if (len(skipped) != len(result["deferred"]) or set(proposed) & set(skipped) or (proposed.keys() | skipped.keys()) - catalog.keys()
                             or any(k not in issues for k in proposed.values())
                             or any(not reason.strip() for reason in skipped.values())):
                         raise ToolFailure("invalid_coverage", "请用目录原名映射到已提交 ID 或说明暂缓原因，不能重复。")
@@ -336,6 +360,9 @@ class AnalysisAgent:
                         Assessment.model_validate_json(json.dumps(assessment)).check(right_catalog(issues.values()))
                     except ValueError as error:
                         raise ToolFailure("invalid_paths", str(error)) from error
+                    stale.difference_update(resolved)
+                    for key in resolved:
+                        refreshed.pop(key, None)
                     coverage.update(proposed)
                     deferred.update(skipped)
                     reconsider.update(result["reconsider"])

@@ -342,7 +342,7 @@ def build_case_tools(library: CaseLibrary, model_dir: Path) -> ToolRegistry:
 
 
 def select_cases(cards, issues):
-    """Select up to five cases for complementary issue coverage, then two slices per issue."""
+    """Preserve explicit choices. Auto-fill two suggestions per issue within five cases."""
     pending = [row for row in cards if any(row["issues"].values())]
     chosen = []
     covered = set()
@@ -363,6 +363,11 @@ def select_cases(cards, issues):
         ranked = sorted(((card["case_id"], hit) for card in chosen for hit in card["issues"].get(issue, ())),
                         key=lambda pair: ("智能体核读" not in pair[1].get("retrieval_basis", ()), -pair[1]["score"]))
         if not ranked:
+            continue
+        pinned = [pair for pair in ranked if "智能体核读" in pair[1].get("retrieval_basis", ())]
+        if len(pinned) >= 2:
+            for key, hit in pinned:
+                retained[key].setdefault(issue, []).append(hit)
             continue
         first = ranked[0]
         alternatives = [pair for pair in ranked[1:] if pair[1]["score"] >= first[1]["score"] - 0.15
@@ -407,7 +412,7 @@ def complete_case_search(context, reports, *, excluded=()):
                         hit["contents"] = slice_contents(dict(legacy, slice_id=hit["slice_id"]))
                     key = (case["case_id"], issue, hit["slice_id"])
                     if key not in excluded and (key[-1] not in by_slice or
-                            ("智能体核读" in hit.get("retrieval_basis", ()), hit["score"]) >
+                            ("智能体核读" in hit.get("retrieval_basis", ()), hit["score"]) >=
                             ("智能体核读" in by_slice[key[-1]].get("retrieval_basis", ()), by_slice[key[-1]]["score"])):
                         by_slice[key[-1]] = hit
                 current["issues"][issue] = list(by_slice.values())

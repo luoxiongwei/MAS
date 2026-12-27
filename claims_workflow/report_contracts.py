@@ -72,6 +72,9 @@ class StrategyAction(Contract):
 
 
 class ClaimOption(Contract):
+    right_id: str = ""
+    status: str = "直接依据待核"
+    formula: str = ""
     name: str
     reason: str
     conditions: tuple[str, ...]
@@ -81,7 +84,7 @@ class ClaimOption(Contract):
 class LitigationRight(Contract):
     right_id: str
     name: str
-    route: Literal["合同请求", "法定请求", "合同受限的备选路径"]
+    route: Literal["合同请求", "法定请求", "合同受限的备选路径", "条件性请求", "依据待核"]
     conditions: tuple[str, ...]
     basis: tuple[Citation, ...]
     evidence: tuple[str, ...]
@@ -89,7 +92,18 @@ class LitigationRight(Contract):
     obstacle: str | None = None
 
 
+class RegisterEntry(Contract):
+    request_id: str
+    issue_id: str
+    title: str
+    status: str
+    route: str
+    items: tuple[str, ...]
+    conditions: tuple[str, ...]
+
+
 class ReportDelivery(Contract):
+    claim_register: tuple[RegisterEntry, ...] = ()
     amounts: tuple[ClaimAmount, ...]
     actions: tuple[StrategyAction, ...]
     litigation_rights: tuple[LitigationRight, ...]
@@ -111,6 +125,7 @@ class ParagraphChoice(Contract):
 
 
 class ClaimReport(Contract):
+    right_notes: dict[str, str] = Field(default_factory=dict)
     paragraphs: tuple[ParagraphChoice, ...] = ()
     assessment: Assessment | None = None
     sections: tuple[ClaimSection, ...] = ()

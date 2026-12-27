@@ -218,6 +218,26 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(state["outcome"], "analysis_with_gaps")
             self.assertTrue(any("调用上限" in gap for gap in state["warnings"]))
 
+    def test_refreshed_issue_can_cover_event_by_id(self):
+        from claims_workflow.agent.analysis_agent import AnalysisProgress
+        from claims_workflow.contracts import SearchTask, AnalysisTask
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            claim = demo_input().model_copy(update={"matter_id": uuid4().hex})
+            ctx = ToolContext(claim, root, root / claim.matter_id / "artifacts")
+            ref = ctx.save("matter", {"event_responsibilities": [
+                {"event_keyword": "停工", "event_id": "ev1"}]})
+            task = AnalysisTask(search=SearchTask(claim=claim, intake=IntakeResult(matter_ref=ref, search_terms=())),
+                                cases=SearchResult(status="ok"), clauses=SearchResult(status="ok"), follow_up_used=False)
+            saved = AnalysisProgress(stale_issues=("停工",), refreshed={"停工": ()}).model_dump_json()
+            def run(*, tools, inputs):
+                if not inputs["observations"]:
+                    return issue("work", "施工经过", "按条件停工", {"ref": inputs["initial_material"][0]["ref"], "quote": "停工令"})
+                return action("complete_analysis", assessment={"overview": "停工"}, coverage={"ev1": "work"})
+            result, _ = AnalysisAgent(root, run, max_steps=2).run(task, saved)
+            self.assertFalse(result.incomplete)
+            self.assertEqual(ctx.load(result.analysis_ref, "analysis")["event_issues"], {"ev1": "work"})
+
     def test_coverage_and_assessment_before_finish(self):
         from claims_workflow.contracts import SearchTask, AnalysisTask
         with TemporaryDirectory() as directory:

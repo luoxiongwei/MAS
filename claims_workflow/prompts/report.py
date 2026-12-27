@@ -28,3 +28,5 @@ REVIEW_INSTRUCTIONS = """你审稿的是给承包人的工程索赔推演与建�
 只有现有事由与上游判断有明确矛盾、会改变行动方向，且无法给出有用条件建议时，才调用 request_analysis_recheck。
 不得补写事实、增加无依据的请求或用模型创作引文。模型输出只作为结构化修改或复核建议。
 例如，对方拟扣维修费时，先建议回应异议及核对依据，并将已经扣款后的请求放在条件分支。无需知道金额。"""
+
+REVIEW_INSTRUCTIONS += "\n先读 draft.claim_register 与 review，检查每项请求的去向。不得把受限项目计入现实请求，不同路径不合并。按 assessment.primary_path 优先组织章节。用 inspect_analysis 展开有疑问的争点。在 finish_report 的 right_notes 按权利 ID 写条件性请求的障碍与具体应对，不改变依据或新增请求。若实际交接缺失请求，优先申请复核。"

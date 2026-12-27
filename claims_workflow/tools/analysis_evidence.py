@@ -137,6 +137,8 @@ def collect_evidence(task: AnalysisTask, context: ToolContext, *, issue_catalog=
         if matter is not None:
             for triple in matter.get("event_responsibilities", []):
                 if triple.get("event_keyword"):
+                    if triple.get("event_id"):
+                        entry(triple["event_keyword"])["event_id"] = triple["event_id"]
                     entry(triple["event_keyword"])["front_hints"] = {
                         "employer": triple.get("employer_responsibility_keyword"),
                         "contractor": triple.get("contractor_obligation_keyword")}

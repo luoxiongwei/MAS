@@ -78,49 +78,49 @@ def build_delivery(report, claimant_role="承包人"):
     entries = []
     options = {}
 
-    def add_option(name, item, reason, citations):
-        earlier = options.get(name)
-        cases = tuple(c for c in citations if report.sources[c.ref].kind == "case")
-        options[name] = ClaimOption(name=name, reason=earlier.reason if earlier else item.reason or reason,
+    from claims_workflow.report_contracts import RegisterEntry
+    register = []
+    paths = {k: p.title for p in report.assessment.paths for k in p.rights} if report.assessment else {}
+
+    def add_option(rid, name, item, reason, citations, status="直接依据待核", formula=""):
+        key = (rid, name)
+        earlier = options.get(key)
+        refs = tuple(c for c in citations if report.sources[c.ref].kind in {"case", "clause"})
+        options[key] = ClaimOption(right_id=rid, name=name, status=status, formula=formula,
+                                   reason=earlier.reason if earlier else item.reason or reason,
                                    conditions=tuple(dict.fromkeys((*(earlier.conditions if earlier else ()), item.conditions))),
-                                   basis=tuple(dict.fromkeys((*(earlier.basis if earlier else ()), *cases))))
+                                   basis=tuple(dict.fromkeys((*(earlier.basis if earlier else ()), *refs))))
+
     for request in report.requests:
         right = request.finding
         issue = issues[request.issue_id]
         if (right.requesting_party or "承包人") != claimant_role:
             continue
+        rid = request.request_id
         basis = tuple(c for c in right.citations if report.sources[c.ref].kind in {"clause", "case"})
-        if request.readiness in {"存在合同限制", "条件未满足"}:
-            continue
-        item_rows = [(item, name) for item in right.items
-                     for name in ([row[1] for row in formula_rows(item)] or [item.name])]
-        reason = (issue.most_likely or right).text
-        for item, name in item_rows:
-            if not amount_basis(name, item.citations or basis, report.sources):
-                add_option(name, item, reason, item.citations or basis)
         case_route = request.basis == "案例法条线索"
-        if not case_route and not any(report.sources[c.ref].kind == "clause" for c in basis):
-            continue
-        matched = tuple(dict.fromkeys(name for _, name in item_rows))
-        names = tuple(dict.fromkeys(name for item, name in item_rows
-                                    if amount_basis(name, item.citations or basis, report.sources)))
-        suggested_title = "、".join(
-            f"请求返还{name.removeprefix('应返还')}" if name.startswith(("应返还", "被不当扣减"))
-            else f"请求支付{name}" for name in names
-        )
-        title = right.request_title or suggested_title or issue.title
-        if not case_route and not right.request_title and matched and not names:
-            continue
-        if not right.request_title and "停工直接损失" in names:
-            title = "合同无效时请求赔偿停工损失" if "无效" in right.text else "有效合同下请求赔偿停工损失"
-        if not right.request_title and not right.items:
-            continue
+        restricted = request.readiness in {"存在合同限制", "条件未满足"}
+        has_clause = any(report.sources[c.ref].kind == "clause" for c in basis)
+        route = ("条件性请求" if restricted else "法定请求" if case_route else
+                 "合同请求" if has_clause else "依据待核")
         conditions = tuple(c.text for c in right.conditions)
         if case_route:
             conditions += (CASE_LAW_CHECK,)
-        entries.append((request.request_id, issue, title,
-                        "法定请求" if case_route else "合同请求",
-                        conditions, basis, () if case_route else right.items, reason, None))
+        names = tuple(dict.fromkeys(item.name for item in right.items))
+        title = right.request_title or ("、".join(names) if names else issue.title)
+        if not right.request_title and "停工直接损失" in names:
+            title = "合同无效时请求赔偿停工损失" if "无效" in right.text else "有效合同下请求赔偿停工损失"
+        reason = (issue.most_likely or right).text
+        register.append(RegisterEntry(request_id=rid, issue_id=issue.issue_id, title=title,
+                                      status=request.readiness, route=route, items=names, conditions=conditions))
+        reserve = restricted or case_route or not has_clause
+        if reserve:
+            status = request.readiness if restricted else ("适用法条与损失范围待核" if case_route else "直接依据待核")
+            for item in right.items:
+                for _, name, formula, _ in formula_rows(item) or [((), item.name, "", ())]:
+                    add_option(rid, name, item, reason, item.citations or basis, status, formula)
+        entries.append((rid, issue, title, route, conditions, basis, () if reserve else right.items,
+                        reason, right.text if restricted or route == "依据待核" else None))
     for issue in report.issues:
         for index, exception in enumerate(issue.exceptions, 1):
             if (claimant_role != "承包人" or exception.status == "现有材料不支持"
@@ -174,10 +174,10 @@ def build_delivery(report, claimant_role="承包人"):
                     candidate = tuple(c for c in basis if report.sources[c.ref].kind == "case")
                 item_basis = amount_basis(name, candidate, report.sources)
                 if not item_basis:
-                    add_option(name, item, reason, candidate)
+                    add_option(right_id, name, item, reason, candidate, formula=formula)
                     continue
                 # Keep alternative legal routes separate. Repeated entries on the same route share an item.
-                path = next((p.title for p in report.assessment.paths if right_id in p.rights), None) if report.assessment else None
+                path = paths.get(right_id)
                 key = name, route, path
                 if key not in amounts:
                     amounts[key] = ClaimAmount(
@@ -199,7 +199,7 @@ def build_delivery(report, claimant_role="承包人"):
     valid_right_ids = {right.right_id for right in rights}
     actions = [action.model_copy(update={"right_ids": tuple(r for r in action.right_ids if r in valid_right_ids)})
                for action in actions]
-    supported = {item.name for item in amounts.values()}
-    return ReportDelivery(amounts=tuple(amounts.values()), actions=tuple(actions), litigation_rights=tuple(rights),
-                          options=tuple(item for item in options.values() if item.name not in supported),
+    supported = {(rid, item.name) for item in amounts.values() for rid in item.right_ids}
+    return ReportDelivery(claim_register=tuple(register), amounts=tuple(amounts.values()), actions=tuple(actions), litigation_rights=tuple(rights),
+                          options=tuple(item for item in options.values() if (item.right_id, item.name) not in supported),
                           validation_issues=tuple(dict.fromkeys(warnings)))

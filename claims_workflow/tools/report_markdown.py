@@ -128,11 +128,40 @@ def render_markdown(report, claimant_role, *, excerpts=None):
     if report.assessment:
         line("案情与责任初判", report.assessment.overview)
     paths = report.assessment.paths if report.assessment else ()
+    primary = report.assessment.primary_path if report.assessment else None
+    if primary:
+        paths = sorted(paths, key=lambda path: path.title != primary)
+        line("优先核查路径", primary)
     path_by_id = {key: path.title for path in paths for key in path.rights}
     if not delivery.amounts and not delivery.options:
         line("", "现有叙述尚未形成可列明的款项建议。")
     amounts = {item.item_id: item for item in delivery.amounts}
-    sections = sorted(sections_for(report), key=lambda s: s[3])
+    def render_options(items):
+        groups = {}
+        for item in items:
+            key = (item.right_id, item.status)
+            groups.setdefault(key, []).append(item)
+        for (rid, status), items in groups.items():
+            title = right_labels.get(rid, "待核请求")
+            heading("条件性事项 · " + title, 2)
+            if rid in path_by_id:
+                line("适用路径", path_by_id[rid])
+            line("列项说明", status + "，暂不计入当前请求。")
+            reasons = {item.reason for item in items}
+            if len(reasons) == 1:
+                line("共同事由", items[0].reason)
+            for item in items:
+                description = [item.reason] if len(reasons) > 1 else []
+                description.extend([item.formula, *item.conditions])
+                line(item.name, "；".join(dict.fromkeys(v for v in description if v)))
+            basis(tuple(dict.fromkeys(c for row in items for c in row.basis)), rights=(rid,))
+
+    preferred = [i for i in delivery.options if primary and path_by_id.get(i.right_id) == primary]
+    render_options(preferred)
+    def priority(section):
+        first = primary and any(path_by_id.get(rid) == primary for key in section[2] for rid in amounts[key].right_ids)
+        return (not first, section[3])
+    sections = sorted(sections_for(report), key=priority)
     for title, reason, ids, conditional in sections:
         rows = [amounts[key] for key in ids]
         heading(("条件性事项 · " if conditional else "") + title, 2)
@@ -156,13 +185,10 @@ def render_markdown(report, claimant_role, *, excerpts=None):
             line("适用条件" if len(names) == len(rows) else "、".join(names), condition)
     if sections:
         line("请求汇总", "、".join(s[0] for s in sections if not s[3]) or "暂未形成现实请求")
-    if delivery.options:
-        heading("可进一步核查的备选项目", 2)
-        for option in delivery.options:
-            line(option.name, option.reason)
-            line("适用条件", "；".join(option.conditions))
-            basis(option.basis)
-            line("依据状态", "该项目的直接依据仍待核查。")
+    other = [i for i in delivery.options if i not in preferred]
+    if other:
+        line("可进一步核查的备选项目", "按各自成立条件分别核对，相同损失不重复计取。")
+        render_options(other)
     heading("二、行动策略", 1)
     for category in ("预防", "减损"):
         heading(f"{category}策略", 2)
@@ -188,10 +214,12 @@ def render_markdown(report, claimant_role, *, excerpts=None):
         heading(right.name, level)
         line("路径", right.route)
         if right.obstacle:
-            line("合同限制", right.obstacle)
+            line("合同限制" if right.route == "合同受限的备选路径" else "主张边界", right.obstacle)
         if right.conditions:
             line("成立条件", "；".join(right.conditions))
-        basis(right.basis, alternative=right.obstacle is not None, rights=(right.right_id,))
+        basis(right.basis, alternative=right.route == "合同受限的备选路径", rights=(right.right_id,))
+        if note := report.right_notes.get(right.right_id):
+            line("主张建议", note)
         if right.evidence:
             line("建议准备", "、".join(right.evidence))
     for path in paths:

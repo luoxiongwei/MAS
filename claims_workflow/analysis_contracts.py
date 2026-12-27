@@ -16,6 +16,7 @@ class Assessment(Contract):
     overview: str = Field(min_length=1)
     paths: tuple[LegalPath, ...] = ()
     comparison: str = ""
+    primary_path: str | None = Field(default=None, description="按最可能事实优先说明的路径原名，可留空")
 
     def check(self, catalog):
         ids = [key for path in self.paths for key in path.rights]
@@ -24,6 +25,8 @@ class Assessment(Contract):
         if len(self.paths) > 1 and not self.comparison.strip():
             raise ValueError("多路径须比较成立前提、利益及风险。")
         titles = {p.title.strip() for p in self.paths}
+        if self.primary_path is not None and self.primary_path not in {p.title for p in self.paths}:
+            raise ValueError("主路径须与既有路径名称一致。")
         if len(titles) != len(self.paths) or "" in titles or not self.overview.strip() or any(
                 not p.premise.strip() for p in self.paths):
             raise ValueError("全案概述和路径前提须完整，路径名称不能重复。")

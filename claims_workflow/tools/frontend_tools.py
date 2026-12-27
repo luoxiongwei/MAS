@@ -401,7 +401,10 @@ def build_frontend_tools(parser, indexer=None, *, reuse_general_terms: bool = Tr
             if len(keywords) != 3 or seen.intersection(keywords):
                 raise ToolFailure("duplicate_keyword", "每组须有三个不同的术语，各组之间不得用重复术语凑数。")
             seen.update(keywords)
-            records.append({**item.model_dump(mode="json"), **locate(item.quote), "status": "待核"})
+            location = locate(item.quote)
+            identity = f"{context.scope.name}:{location['start']}:{location['end']}:{item.event_keyword}"
+            records.append({**item.model_dump(mode="json"), **location, "status": "待核",
+                            "event_id": "ev-" + sha256(identity.encode()).hexdigest()[:16]})
         gaps = [] if len(records) >= 5 else [f"仅整理出 {len(records)} 组有原文支持的事件线索，未达到五组、十五个关键词的验收标准。"]
         return {
             "ref": context.save("matter", {"facts": facts, "event_responsibilities": records}),

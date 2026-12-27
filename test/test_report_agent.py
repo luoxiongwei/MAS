@@ -30,7 +30,7 @@ class ReportTests(unittest.TestCase):
         assessment = Assessment(overview="工程暂停", paths=(one, two), comparison="按能否复工区分。")
         assessment.check({"a", "b"})
         Assessment(overview="仅有一个争点").check({"a"})
-        for invalid in ({"comparison": ""}, {"paths": (one,)},
+        for invalid in ({"primary_path": "不存在"}, {"comparison": ""}, {"paths": (one,)},
                         {"paths": (one, two.model_copy(update={"rights": ("a", "b")}))}):
             with self.assertRaises(ValueError):
                 assessment.model_copy(update=invalid).check({"a", "b"})
@@ -128,6 +128,20 @@ class ReportTests(unittest.TestCase):
                 "decision_notes": [{"stage": "请求与条件", "text": "签审决定付款审查范围。", "citations": [citation]}],
                 "evidence_gaps": ["进度款付款账目"],
             }
+            from claims_workflow.agent.report_agent import build_request, review_delivery
+            from claims_workflow.tools.delivery import build_delivery
+            from claims_workflow.report_contracts import ClaimReport
+            limited = load_issue({**issue, "rights": [{**issue["rights"][0], "status": "受合同限制"}]})
+            sources = {key: ReportSource(kind="clause", label="进度款", locator={}) for key in (ref, second_ref)}
+            request = build_request(limited, 1, limited.rights[0], sources)
+            report = ClaimReport(matter_id="m", revision_id="r", analysis_ref="test", issues=(limited,),
+                                 requests=(request,), actions=(), sources=sources, gaps=())
+            delivery = build_delivery(report)
+            self.assertFalse(delivery.amounts)
+            self.assertEqual({row.right_id for row in delivery.options}, {request.request_id})
+            self.assertEqual(review_delivery(report, delivery, "承包人")["retained"], 1)
+            self.assertEqual(review_delivery(report, delivery.model_copy(update={"litigation_rights": ()}),
+                                             "承包人")["missing"], [request.request_id])
             invalid = {**issue, "issue_id": "unsupported", "rights": [
                 {**issue["rights"][0], "citations": [{**citation, "quote": "不存在的编造引文"}]}]}
             valid_original_quote = {**issue, "facts": [

@@ -219,6 +219,26 @@ class CaseRetrievalTests(unittest.TestCase):
         review = self.context.load(result.review_refs[0], "retrieval-review")
         self.assertEqual(review["steps"][-1]["quality"]["reviewed_count"], 0)
 
+    def test_explicit_reviews_survive_auto_ranking(self):
+        from claims_workflow.agent.case_retriever import select_cases
+        cards = [{"case_id": str(i), "issues": {"停工": [
+            {"score": score, "retrieval_basis": ["智能体核读"] if i else [], "adverse_clues": not i}]}}
+            for i, score in enumerate((0.99, 1.0, 0.05, 0.04))]
+        chosen = select_cases(cards, ["停工"])
+        self.assertEqual({row["case_id"] for row in chosen}, {"1", "2", "3"})
+
+    def test_repeated_identical_inspection_stops_with_gap(self):
+        def policy(*, tools, inputs):
+            page = inputs["pages"][0]
+            return ToolCall(name="inspect_cases", arguments=dict(issue=page["issue"], refs=[page["items"][0]["ref"]]))
+        task = SearchTask(claim=self.claim, intake=self.intake)
+        result = AdaptiveRetrievalAgent(self.root, "case-search", CaseRetrievalAgent(self.root),
+                                        policy, compound=True)(task)
+        review = self.context.load(result.review_refs[0], "retrieval-review")
+        self.assertEqual(len(review["decisions"]), 4)
+        self.assertIn("重复核读", review["gap"])
+        self.assertEqual(result.status, "partial")
+
     def test_compound_case_review(self):
         def policy(*, tools, inputs):
             self.assertEqual(set(tools), {"search_cases", "inspect_cases", "select_cases"})
@@ -235,6 +255,8 @@ class CaseRetrievalTests(unittest.TestCase):
         self.assertTrue(result.case_delivery_consolidated)
         review = self.context.load(result.review_refs[0], "retrieval-review")
         self.assertEqual(len(review["decisions"]), 2)
+        self.assertEqual(review["steps"][-1]["quality"]["verified_excluded"], 1)
+        self.assertFalse(review["steps"][-1]["quality"]["decision_mismatches"])
         self.assertTrue(any(c["outcome"] == "excluded" for c in review["steps"][-1]["quality"]["candidates"]))
 
     def test_directory_can_recover_a_slice_outside_keyword_matches(self):

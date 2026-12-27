@@ -35,6 +35,7 @@ class CaseEntry(Contract):
 
 
 class IssueEntry(Contract):
+    event_id: str | None = None
     front_hints: FrontHints | None = None
     contract_queries: tuple[str, ...] = ()
     direct: tuple[ClauseEntry, ...]

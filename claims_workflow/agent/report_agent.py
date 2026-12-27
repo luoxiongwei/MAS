@@ -55,6 +55,7 @@ ACTION_TEMPLATES = (
 )
 
 class FinishReport(Contract):
+    right_notes: dict[str, str] = Field(default_factory=dict, description="按权利 ID 补充主张顺序、障碍与补救，不能改变原结论")
     paragraphs: tuple[ParagraphChoice, ...] = ()
     sections: tuple[ClaimSection, ...] = ()
     reason: str = Field(min_length=1, max_length=300)
@@ -105,6 +106,11 @@ def checked_finish(arguments, report, delivery):
         sections.extend(ClaimSection(title=item.name, reason=item.reason or item.name,
                                      ids=(item.item_id,), conditional=True) for item in remaining.values())
     finish = FinishReport.model_validate_json(json.dumps(raw))
+    valid_ids = {r.right_id for r in delivery.litigation_rights}
+    if any(k not in valid_ids or not v.strip() or len(v) > 400 or "://" in v
+           for k, v in finish.right_notes.items()):
+        warnings.append("权利说明有无效引用或内容，保留原始条件。")
+        finish = finish.model_copy(update={"right_notes": {}})
     return finish.model_copy(update={"paragraphs": tuple(paragraphs.values()), "sections": tuple(sections)}), warnings
 
 
@@ -191,6 +197,31 @@ def edit_claims(delivery, edit):
     return delivery.model_copy(update={"amounts": tuple(revised)})
 
 
+def draft_view(delivery):
+    # Keep verbatim clause text for paragraph selection. Other repeated evidence is addressable.
+    draft = delivery.model_dump(mode="json")
+    for row in draft["amounts"]:
+        row.pop("variables", None)
+    for row in (*draft["amounts"], *draft["options"]):
+        row["basis"] = [c["ref"] for c in row["basis"]]
+    for row in draft["claim_register"]:
+        row.pop("conditions")
+        row.pop("items")
+    return draft
+
+
+def review_delivery(report, delivery, role):
+    expected = {r.request_id for r in report.requests
+                if (r.finding.requesting_party or "承包人") == role}
+    delivered = {r.right_id for r in delivery.litigation_rights}
+    registered = {r.request_id for r in delivery.claim_register}
+    limited = {r.request_id for r in report.requests if r.readiness in {"存在合同限制", "条件未满足"}}
+    current = {key for item in delivery.amounts for key in item.right_ids}
+    return {"expected": len(expected), "retained": len(expected & delivered & registered),
+            "missing": sorted(expected - (delivered & registered)), "misplaced": sorted(current & limited),
+            "conditional": sorted(limited & expected)}
+
+
 class InspectAnalysis(Contract):
     issue_id: str
 
@@ -220,6 +251,10 @@ class ReportGenerator:
         report, delivery, recheck = self.review(task, report, delivery)
         if recheck:
             return DraftResult(draft_ref="pending:analysis", recheck=recheck, gaps=report.gaps)
+        audit = review_delivery(report, delivery, claim.claimant_role)
+        if audit["missing"] or audit["misplaced"]:
+            delivery = delivery.model_copy(update={"validation_issues": (*delivery.validation_issues,
+                "请求交接不完整或受限项目进入当前计项，请复核。")})
         if task.analysis.incomplete:
             delivery = delivery.model_copy(update={"validation_issues": (*delivery.validation_issues,
                                              "分析或退回复核未完成，仅供核查。")})
@@ -280,7 +315,8 @@ class ReportGenerator:
                     **report_view(action_input(report.issues, report.sources, task.analysis_task), review=True),
                     "statement": task.analysis_task.search.claim.statement,
                     "assessment": report.assessment.model_dump(mode="json") if report.assessment else None,
-                    "draft": delivery.model_dump(mode="json"),
+                    "draft": draft_view(delivery) if enabled("report") else delivery.model_dump(mode="json"),
+                    "review": review_delivery(report, delivery, task.analysis_task.search.claim.claimant_role),
                     "decisions": decisions,
                     **({"expanded_issue": expanded} if expanded else {}),
                 })
@@ -310,7 +346,8 @@ class ReportGenerator:
                 if isinstance(decision, (ReviseActions, ReportRecheck)) and decision.issue_id not in known:
                     raise ValueError("unknown issue")
                 if isinstance(decision, FinishReport):
-                    report = report.model_copy(update={"sections": decision.sections, "paragraphs": decision.paragraphs})
+                    report = report.model_copy(update={"sections": decision.sections, "paragraphs": decision.paragraphs,
+                                                       "right_notes": decision.right_notes})
                 if isinstance(decision, ReviseActions):
                     if not decision.actions or any(action.issue_id != decision.issue_id for action in decision.actions):
                         raise ValueError("revision must concern one issue")

@@ -118,6 +118,7 @@ class Review:
             self.reader = build_case_tools(self.library, agent.data_dir / "models" / "bge-m3-int8")
         self.read = {}
         self.reviewed = set()
+        self.expected = {}
         self.seen = set()
         self.searches = 2
         self.focus = self.target
@@ -215,9 +216,17 @@ class Review:
         result = self.agent.retrieve(self.task.model_copy(update={**fields, "follow_up": action.query}))
         if result.status == "unavailable" or not result.detail_refs:
             raise ValueError("补查不可用，保留上次结果")
+        previous = self.current
         self.refresh(result)
+        if self.mismatches():
+            self.refresh(previous)
+            raise ValueError("补查改变了已核读决定，已保留原结果。请先明确调整决定。")
         self.focus = action.issue
         self.supplementary.add(action.issue)
+
+    def mismatches(self):
+        return [key for key, role in self.expected.items()
+                if self.rows.get(key, {}).get("delivered") != role]
 
     def select(self, action):
         valid, errors = {}, []
@@ -234,6 +243,18 @@ class Review:
             else:
                 valid[key] = d
         if valid:
+            pinned = {key for key, row in self.rows.items() if row["review"] not in (None, "exclude")}
+            pinned.difference_update(valid)
+            pinned.update(key for key, d in valid.items() if d.role != "exclude")
+            if self.cases:
+                from .case_retriever import CASE_LIMIT
+                if len({ref.split("/")[0] for _, ref in pinned}) > CASE_LIMIT:
+                    return ["超过全案案例上限，请在同批明确排除要替换的切块。"]
+            else:
+                from .clause_retriever import ISSUE_DELIVERY_LIMIT, MATTER_DELIVERY_LIMIT
+                if (len({ref for _, ref in pinned}) > MATTER_DELIVERY_LIMIT or
+                        any(sum(i == issue for i, _ in pinned) > ISSUE_DELIVERY_LIMIT for issue in self.issues)):
+                    return ["超过条款配额，请在同批明确排除要替换的条款。"]
             if self.cases:
                 result = case_update(self.reader, self.context, self.report, valid.values(), self.rows)
             else:
@@ -241,14 +262,17 @@ class Review:
                 result = self.agent.retrieve(task, review=list(valid.values()))
             if not result.detail_refs or result.status == "unavailable":
                 raise ValueError("未能合并决策，保留原交付")
+            previous = self.current
             self.refresh(result)
-            for key, d in valid.items():
-                actual = self.rows.get(key, {}).get("delivered")
-                expected = {"include": "recommended", "adverse": "supporting", "exclude": None}.get(d.role, d.role)
-                if actual != expected:
-                    errors.append(f"{d.ref} 未实现预期选择，请核对配额和冲突")
-                else:
-                    self.reviewed.add(key)
+            expected = {key: {"include": "recommended", "adverse": "supporting",
+                              "exclude": None}.get(d.role, d.role) for key, d in valid.items()}
+            lost = [key for key, role in {**self.expected, **expected}.items()
+                    if self.rows.get(key, {}).get("delivered") != role]
+            if lost:
+                self.refresh(previous)
+                return [f"选择冲突，已回滚本批，请调整 {lost}"]
+            self.expected.update(expected)
+            self.reviewed.update(valid)
         if action.finish and any(r["review"] != "exclude" for r in self.rows.values()) and not self.reviewed:
             errors.append("请核读关键候选，并至少提交一项有原文依据的复核决定。")
         return errors
@@ -291,6 +315,14 @@ class Review:
                 action = visible[call.name][0].model_validate_json(json.dumps(call.arguments))
                 entry["arguments"] = action.model_dump(mode="json")
                 if call.name == inspect:
+                    if len(trace) >= 3 and all(
+                            all(prev.get(k) == entry[k] for k in ("action", "input_ref", "arguments"))
+                            for prev in trace[-3:-1]):
+                        if len(trace) >= 4 and trace[-2].get("repeat"):
+                            gap = "重复核读相同页面且无新进展，保留已确认的材料。"
+                            break
+                        entry["repeat"] = True
+                        raise ValueError("已连续读取同页，请翻页、调整目标或提交决定。")
                     feedback = self.inspect(action)
                     history.append(entry["arguments"])
                     continue
@@ -327,6 +359,10 @@ class Review:
         for row in self.coverage["candidates"]:
             row["verified"] = (row["issue"], row["ref"]) in self.reviewed
         self.coverage["reviewed_count"] = len(self.reviewed)
+        self.coverage["decision_mismatches"] = self.mismatches()
+        self.coverage["verified_selected"] = sum(role is not None and
+            self.rows.get(key, {}).get("delivered") == role for key, role in self.expected.items())
+        self.coverage["verified_excluded"] = sum(role is None for role in self.expected.values())
         checked = {k[0] for k in self.reviewed if self.rows.get(k, {}).get("delivered")}
         self.coverage["unchecked_issues"] = [i for i in self.issues
             if self.coverage["coverage"][i]["selected"] and i not in checked]

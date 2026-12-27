@@ -64,11 +64,13 @@ class ContextTests(unittest.TestCase):
     def test_focus_restore(self):
         data = dict(issue_catalog={"a": {}, "b": {"token": "other"}},
                     case_guide=[{"blocks": {"s": {"recommended_for": ["b"]}}}],
-                    submitted_issues=[], stale_issues=[],
+                    submitted_issues=[dict(issue_id="b", title="补款", rights=["迟延利息"])], stale_issues=[],
                     observations=[dict(tool="focus_issue", result={"issue_id": "a"})])
         self.assertNotIn("other", json.dumps(analysis_view(data)))
+        self.assertNotIn("rights", analysis_view(data)["submitted_issues"][0])
         self.assertFalse(analysis_view(data)["case_guide"][0]["blocks"])
         data["observations"].append(dict(tool="focus_issue", result={"issue_id": "*"}))
+        self.assertIn("rights", analysis_view(data)["submitted_issues"][0])
         self.assertEqual(analysis_view(data)["case_guide"], data["case_guide"])
         self.assertIn("other", json.dumps(analysis_view(data)))
 

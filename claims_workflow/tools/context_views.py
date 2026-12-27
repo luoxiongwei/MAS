@@ -52,17 +52,32 @@ def issue_view(issue):
     return without_quotes({k: issue[k] for k in keys if k in issue})
 
 
+def submitted_view(issue):
+    """Preserve conclusions and boundaries. Full findings remain available via read_issue_analysis."""
+    view = issue_view(issue)
+    for key in ("employer_position", "contractor_position", "decision_notes"):
+        view.pop(key, None)
+    view["rights"] = [{k: v for k, v in right.items() if k in
+                       ("request_title", "requesting_party", "status", "text", "conditions")}
+                      if isinstance(right, dict) else right for right in view.get("rights", [])]
+    return view
+
+
 def analysis_view(payload):
     if not enabled("analysis"):
         return payload
     stale = set(payload["stale_issues"])
     views = [{"issue_id": i["issue_id"], "title": i["title"], "status": "待重新核验"}
-             if i["issue_id"] in stale else issue_view(i) for i in payload["submitted_issues"]]
+             if i["issue_id"] in stale else submitted_view(i) for i in payload["submitted_issues"]]
     obs = payload["observations"]
     focus = payload.get("focus") or next((x["result"]["issue_id"] for x in reversed(obs)
                   if x["tool"] == "focus_issue" and "result" in x), None)
     catalog = payload.get("issue_catalog", {})
     if focus in catalog:
+        current = payload.get("coverage", {}).get(focus, focus)
+        views = [view if view["issue_id"] == current or view["issue_id"] in stale else
+                 {"issue_id": view["issue_id"], "title": view["title"], "collapsed": True}
+                 for view in views]
         guide = [{**card, "blocks": {sid: block for sid, block in card["blocks"].items()
                                      if focus in block["recommended_for"]}}
                  for card in payload["case_guide"]]
@@ -81,13 +96,18 @@ def analysis_view(payload):
             history.append(item)
     return {**payload, "submitted_issues": views, "observations": [{k: v for k, v in row.items() if k != "arguments_digest"}
                                                        for row in history + obs[-2:]],
-            "context_note": "已提交争点为摘要。按需用 read_issue_analysis 展开，旧阅读记录不可作为当前引文，请核对最新证据。聚焦时仅展示对应推荐切块，使用 focus_issue 输入 * 恢复全案，完成前核对关联争点和相反证据。"}
+            "context_note": "已提交争点为摘要。案例引用按切块 ID 查 case_guide，争点另列 refs 时优先使用。按需用 read_issue_analysis 展开，旧阅读记录不可作为当前引文，请核对最新证据。聚焦时仅展示对应推荐切块，使用 focus_issue 输入 * 恢复全案，完成前核对关联争点和相反证据。"}
 
 
 def report_view(payload, review=False):
     if not enabled("report"):
         return payload
-    # Preserve all reasoning for action planning, all verbatim citations in the draft.
+    if review and "sources" in payload:
+        # Full details remain available via inspect_analysis.
+        return {**payload, "issues": [without_quotes({k: v for k,v in issue.items() if k in
+                ("issue_id","title","most_likely","decision_notes","evidence_gaps","exception_review")})
+                for issue in payload["issues"]]}
+    # Action planning requires causal analysis, but not repeated quotations.
     return {**payload, "issues": [issue_view(i) if review else without_quotes(i)
                                   for i in payload["issues"]]}
 

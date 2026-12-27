@@ -182,20 +182,22 @@ def select_delivery(issues, prior_refs, reviews=None):
         selected[index][key] = candidate
         used.add(key)
 
+    # Reserve all reviewed items before filling remaining slots by query.
+    if reviews:
+        for index, (issue, candidates) in enumerate(issues):
+            for item in candidates:
+                if reviews.get((issue.issue, item.clause.clause_id)) in ("direct", "supporting", "adverse"):
+                    retain(index, item)
+
     # Give each issue one slot before additional queries exhaust the matter budget.
     for index, (_, candidates) in enumerate(issues):
+        if selected[index]:
+            continue
         ranked = sorted(candidates, key=lambda row: row.hit.relevance != "direct")
         for candidate in ranked:
             retain(index, candidate)
             if selected[index]:
                 break
-
-    # Verified issue-level decisions do not imply a match for every original keyword.
-    if reviews:
-        for index, (issue, candidates) in enumerate(issues):
-            for item in candidates:
-                if reviews.get((issue.issue, item.clause.clause_id)) in ("direct", "adverse"):
-                    retain(index, item)
 
     # Reserve a direct hit for each independent query before filling spare slots.
     for batch in zip_longest(*(tuple(dict.fromkeys(issue.queries)) for issue, _ in issues)):

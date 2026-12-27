@@ -30,11 +30,14 @@ def replay(folder):
             msg["content"] = json.dumps(data, ensure_ascii=False)
             new.append(measure(request)["messages_chars"])
         if old:
-            print(role, len(old), sum(old), sum(new), max(old), max(new), sum(tools))
+            actions = [json.loads(path.read_bytes()) for path in sorted(folder.glob(f"{role}-out-*.json"))]
+            repeats = sum(bool(a.get("name")) and a.get("name") == b.get("name")
+                          and a.get("arguments") == b.get("arguments") for a, b in zip(actions, actions[1:]))
+            print(role, len(old), sum(old), sum(new), max(old), max(new), sum(tools), len(actions), repeats)
 
 
 if __name__ == "__main__":
     import sys
     os.environ.setdefault("MAS_CONTEXT", "front,contract,cases,analysis,report,repair")
-    print("role turns before after peak_before peak_after original_tool_chars")
+    print("role turns before after peak_before peak_after original_tool_chars recorded_actions adjacent_identical")
     replay(Path(sys.argv[1]))

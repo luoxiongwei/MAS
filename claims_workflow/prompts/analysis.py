@@ -32,3 +32,5 @@ INSTRUCTIONS = """<role>
 
 INSTRUCTIONS += """
 retrieval 的 last_review 只反映最近一轮，unchecked_issues 应优先核对原文，已复核也不能直接推定适用。完成前检查 issue_catalog 的全部键。complete_analysis 必交 assessment。coverage 将每个原目录名映射到已提交的 issue_id，可合并相关争点。例：停工与复工都归入 work。无关或无法判断的项用 deferred 逐项说明原因，不得静默跳过。已自动匹配的 coverage 无需重复。若有足够事实，提交最可能判断、责任及支持依据。收到退回时先解决具体矛盾，再核对全案，保留未解决的限制。"""
+
+INSTRUCTIONS += "\n用户答复或补检后提交新判断。事件用目录名或 event_id 关联，分析争点使用独立稳定 ID，允许多事件合并。明确互斥路径时，primary_path 填按事实优先核查的路径原名，不按利益大小选择。受限请求仍应列明障碍和有条件计项。"
