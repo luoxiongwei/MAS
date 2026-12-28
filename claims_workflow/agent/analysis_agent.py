@@ -400,7 +400,9 @@ def search_summary(result: SearchResult, context=None):
             audit = context.load(result.review_refs[-1], "retrieval-review")
             quality = audit["steps"][-1]["quality"]
             summary["last_review"] = {"reviewed_count": quality["reviewed_count"],
-                                      "unchecked_issues": quality["unchecked_issues"]}
+                                      "unchecked_issues": quality["unchecked_issues"],
+                                      "sufficiency": {k: {"status": v["status"], "reason": v["reason"]}
+                                                      for k, v in quality.get("sufficiency", {}).items()}}
         except (KeyError, IndexError, TypeError, ValueError, OSError, ToolFailure):
             summary["last_review"] = {"status": "复核记录不可核验，请按原文确认。"}
     return summary

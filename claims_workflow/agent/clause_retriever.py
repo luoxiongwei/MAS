@@ -112,6 +112,7 @@ class DeliveryCandidate:
     clause: ClauseHit
     hit: IssueHit
     evidence_queries: tuple[str, ...]
+    review_only: bool = False
 
 
 CANDIDATES = TypeAdapter(list[tuple[ClauseIssueResult, list[DeliveryCandidate]]])
@@ -123,7 +124,7 @@ def apply_reviews(deliveries, reviews):
         kept = []
         for candidate in candidates:
             decision = reviews.get((issue.issue, candidate.clause.clause_id))
-            if decision == "exclude":
+            if decision == "exclude" or (candidate.review_only and not decision):
                 continue
             if decision == "direct":
                 hit = candidate.hit.model_copy(update={"relevance": "direct"})
@@ -158,6 +159,8 @@ def combine_candidates(rounds):
                 continue
             key = clause.clause_id
             old = pool.get(key)
+            if old and candidate.review_only and not old.review_only:
+                continue
             if old is None or not old.evidence_queries:
                 pool[key] = candidate
             elif candidate.evidence_queries:
@@ -376,6 +379,12 @@ class ClauseRetrievalAgent:
         special_addresses.update(address for child in repository.child_records.values()
                                  if repository.parents[child["parent_id"]].contract_part == "special"
                                  and (address := self.clause_address(child)))
+        filtering = {}
+        for query, ids in match_by_query.items():
+            for key in ids:
+                child = repository.child_records.get(key)
+                if child is None or self.overridden_by_special(repository, child, special_addresses):
+                    filtering.setdefault(query, {})[key] = "missing_child" if child is None else "special_override"
         match_by_query = {
             query: [key for key in ranking if key in repository.child_records
                     and not self.overridden_by_special(repository, repository.child_records[key], special_addresses)]
@@ -423,6 +432,8 @@ class ClauseRetrievalAgent:
                     raise ValueError("snapshot mismatch")
                 for q, ranks in pool.get("ranks", {}).items():
                     audit_ranks.setdefault(q, ranks)
+                for q, reasons in pool.get("filtering", {}).items():
+                    filtering.setdefault(q, reasons)
                 reviews.update({(i, c): d for i, c, d in pool.get("reviews", ())})
                 prior.extend(CANDIDATES.validate_json(json.dumps(pool["rows"])))
                 for link in pool["references"]:
@@ -437,18 +448,34 @@ class ClauseRetrievalAgent:
             reviews.update({(d.issue, d.ref): d.role for d in review})
         elif review:
             reviews[review.issue, review.clause_id] = review.decision
+        pool_rows = CANDIDATES.dump_python(deliveries, mode="json")
+        eligible = apply_reviews(deliveries, reviews)
+        reservations = select_delivery(eligible, () if prior else task.prior_clause_refs, reviews)
+        outcomes = {}
+        for (issue, items), reserved in zip(deliveries, reservations, strict=True):
+            reasons = outcomes[issue.issue] = {}
+            for item in items:
+                key = item.clause.clause_id
+                if key in reserved:
+                    reason = "delivered"
+                elif reviews.get((issue.issue, key)) == "exclude":
+                    reason = "excluded"
+                elif item.review_only:
+                    reason = "no_rule_support"
+                else:
+                    reason = "issue_limit" if len(reserved) >= ISSUE_DELIVERY_LIMIT else "matter_limit"
+                reasons[key] = reason
         candidate_ref = context.save("clause-candidates", {
+            "filtering": filtering, "outcomes": outcomes,
             "ranks": audit_ranks,
             "reviews": [[i, c, d] for (i, c), d in reviews.items()],
-            "snapshot": task.intake.contract_snapshot_ref, "rows": CANDIDATES.dump_python(deliveries, mode="json"),
+            "snapshot": task.intake.contract_snapshot_ref, "rows": pool_rows,
             "references": [row.model_dump(mode="json") for row in references.values()],
             "conflicts": [row.model_dump(mode="json") for row in conflicts.values()], "gaps": gaps,
         })
-        if reviews:
-            deliveries = apply_reviews(deliveries, reviews)
         issue_results = []
         delivered = {}
-        for (issue, candidates), reserved in zip(deliveries, select_delivery(deliveries, () if prior else task.prior_clause_refs, reviews), strict=True):
+        for (issue, candidates), reserved in zip(eligible, reservations, strict=True):
             chosen = [item for item in candidates if item.clause.clause_id in reserved]
             delivered.update((item.clause.clause_id, item.clause) for item in chosen)
             query_evidence = {query: tuple(item.clause.clause_id for item in chosen if query in item.evidence_queries)
@@ -582,8 +609,7 @@ class ClauseRetrievalAgent:
                 supporting |= any(entry.applicability is None or entry.applicability.status != "触发条件不同"
                                   for entry in (*matched_rules, *support))
                 supporting |= exact
-            if not supporting:
-                continue
+            # Retain filtered hits only in the scoped review pool. They cannot fill spare slots.
             node = repository.nodes.get(node_id)
             text = child["text"] if unit_nodes or not node else node["text"]
             if kept_nodes != unit_nodes:
@@ -594,8 +620,8 @@ class ClauseRetrievalAgent:
                 "clause_id": node_id, "child_ids": (child_id,), "contexts": (),
                 "relevance": "direct" if evidence_queries else "supporting", "evidence": tuple(evidence),
                 "categories": tuple(dict.fromkeys(category for segment in evidence for category in segment.categories)),
-            }), tuple(evidence_queries))
-        return sorted(candidates.values(), key=lambda item: not item.evidence_queries)
+            }), tuple(evidence_queries), review_only=not supporting)
+        return sorted(candidates.values(), key=lambda item: (item.review_only, not item.evidence_queries))
 
     @staticmethod
     def document_coverage(repository, names, parsed_ref):

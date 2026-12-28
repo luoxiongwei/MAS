@@ -43,7 +43,9 @@ def clause_rows(report, pool):
             yield dict(issue=key[0], ref=key[1], number=c["number"], part=c["contract_part"],
                        title=c["path"][-1] if c["path"] else c["number"], pool_rank=rank,
                        matched=row["evidence_queries"], ranks=ranks,
-                       initial=row["hit"]["relevance"], review=reviews.get(key),
+                       initial="review_only" if row.get("review_only") else row["hit"]["relevance"],
+                       stage=pool.get("outcomes", {}).get(key[0], {}).get(key[1]),
+                       review=reviews.get(key),
                        delivered=delivered.get(key), text=c["text"], path=c["path"])
 
 

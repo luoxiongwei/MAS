@@ -165,4 +165,12 @@ Vue 表单只有事由描述与相关文件两项。描述栏引导承包人交�
 
 可用 `python -B .intake-data/four_agent_bridge.py --request-only` 从最近一次四智能体测试事项导出首轮请求，核对后即可退出，整个过程不调用模型。
 
+### 检索复核与证据充分性
 
+默认的复合检索工具链（MAS_RETRIEVAL=compound）继续使用 search、inspect、select。未新增查询语言、自动改写或模型生成代码。旧的单独初检接口不执行模型复核，不能将初检命中当作已确认的充分证据。
+
+- 案例按锁定库版本批量跑切块 BM25。词面判断与向量补位仍决定自动建议。另将综合名单和每争点分榜前二的切块开放复核，稀疏排名优先展示待核读候选，允许直接读回原来被词面规则滤掉的事件。此排名为同一库的切块排名，不是案例适用概率。最终最多交付五案。
+- 合同复核目录保留已召回却缺规则支持的正文，默认不参与配额填充。经过核读和引文核验后才可改变角色。保持附件过滤和专用同号优先。智能体对直接性的判断独立于原始查询命中，不伪造查询证据。
+- select 的 assessments 按 issue 给出 status、reason 和 refs。sufficient 至少引用一项同争点已核读且最终保留的直接条款或可比事件；partial 解释尚缺条件；missing 说明本次缺少可用依据。未评估的自动候选为 unchecked，已核读而未评价充分性为 unassessed。补查及改变决定后需重评。没有明确充分性判断时以部分结果交接，分析端只接收状态、理由和原有证据目录。
+- 排障从 SearchResult.detail_refs 对应的检索明细进入 candidate_ref。案例 case-candidates.retrieval_trace 按批次记录分榜、案内准入、词面门槛、BM25 位次和语义通道状态。合同 clause-candidates.ranks、filtering、outcomes 分别记录查询排名、同号过滤和筛选配额结果。review_refs 对应 retrieval-review 的 steps 最后一项 quality 中有 sufficiency、displaced 和 decision_mismatches。调用详情与引用保留在任务范围内，避免回传整份审计记录。
+- 论文方法只作为试验依据。ACORD（ACL 2025）支持分级条款评估，GRASP（EMNLP 2026 Findings）启发按需阅读，Sufficient Context（ICLR 2025）启发把材料不足与阅读失败区分。这里使用现有工具和结构化核验，未复现论文中的训练过程。需要分别测试原查询基线、稀疏名单、落选复核与充分性判断的增益和成本。

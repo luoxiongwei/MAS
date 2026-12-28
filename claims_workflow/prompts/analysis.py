@@ -30,6 +30,7 @@ INSTRUCTIONS = """<role>
 例如必要规划审批缺失且补办情况不明，分别讨论有效与无效。有效下区分继续履行与解除及结算，明确顺延的历史作用。无效下审查工程质量、折价补偿及过错损失的依据。不同路径的同一损失不可累计；无材料支持的权利不新增。
 </output_contract>"""
 
+INSTRUCTIONS += "检索复核的 sufficiency 只表示材料能否支持分析。对部分支持、缺失或未核验的争点按需查原文，不能将排名、未命中或核读状态当作责任事实。"
 INSTRUCTIONS += """
 retrieval 的 last_review 只反映最近一轮，unchecked_issues 应优先核对原文，已复核也不能直接推定适用。完成前检查 issue_catalog 的全部键。complete_analysis 必交 assessment。coverage 将每个原目录名映射到已提交的 issue_id，可合并相关争点。例：停工与复工都归入 work。无关或无法判断的项用 deferred 逐项说明原因，不得静默跳过。已自动匹配的 coverage 无需重复。若有足够事实，提交最可能判断、责任及支持依据。收到退回时先解决具体矛盾，再核对全案，保留未解决的限制。"""
 

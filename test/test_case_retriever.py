@@ -219,6 +219,68 @@ class CaseRetrievalTests(unittest.TestCase):
         review = self.context.load(result.review_refs[0], "retrieval-review")
         self.assertEqual(review["steps"][-1]["quality"]["reviewed_count"], 0)
 
+    def test_bm25_reopens_filtered_slice_but_requires_event_and_comparison(self):
+        from unittest.mock import patch
+        from claims_workflow.agent.analysis_agent import search_summary
+        issue = "停工损失"
+        task = SearchTask(claim=self.claim, intake=self.intake)
+        target = "002/002-A"
+        def policy(*, tools, inputs):
+            page = inputs["pages"][0]
+            row = next(r for r in page["items"] if r["ref"] == target)
+            self.assertEqual(row["bm25_rank"], 1)
+            self.assertIsNone(row["delivered"])
+            if not inputs["history"]:
+                self.assertEqual(inputs["sufficiency"][issue], "unchecked")
+                return ToolCall(name="inspect_cases", arguments=dict(issue=issue, refs=[target]))
+            return ToolCall(name="select_cases", arguments=dict(finish=True, reason="已查明边界", decisions=[
+                dict(issue=issue, ref=target, role="exclude", quote=inputs["feedback"][0]["text"][:10],
+                     reason="案件处理主体争议", difference="没有停工事实")],
+                assessments=[dict(issue=issue, status="partial", reason="该切块只讨论施工主体")]))
+        with patch("claims_workflow.agent.case_retriever.slice_bm25", return_value=({issue: {"002-A": 1}}, "ok")):
+            result = AdaptiveRetrievalAgent(self.root, "case-search", CaseRetrievalAgent(self.root),
+                                            policy, compound=True)(task)
+        review = self.context.load(result.review_refs[0], "retrieval-review")
+        quality = review["steps"][-1]["quality"]
+        self.assertEqual(quality["verified_excluded"], 1)
+        self.assertTrue(quality["pool_ref"])
+        summary = search_summary(result, self.context)["last_review"]
+        self.assertEqual(summary["sufficiency"][issue]["status"], "partial")
+        self.assertNotIn("refs", summary["sufficiency"][issue])
+        self.assertEqual(result.status, "partial")
+
+    def test_case_review_links_sufficient_assessment_to_verified_output(self):
+        from claims_workflow.agent.analysis_agent import search_summary
+
+        def policy(*, tools, inputs):
+            page = inputs["pages"][0]
+            ref = page["items"][0]["ref"]
+            if not inputs["history"]:
+                return ToolCall(name="inspect_cases", arguments=dict(issue=page["issue"], refs=[ref]))
+            return ToolCall(name="select_cases", arguments=dict(finish=True, reason="对照停工事实",
+                decisions=[dict(issue=page["issue"], ref=ref, quote=inputs["feedback"][0]["text"][:12],
+                                role="include", reason="同为停工费用", difference="停工期限尚不清楚")],
+                assessments=[dict(issue=page["issue"], refs=[ref], status="sufficient",
+                                  reason="仅用于比较停工与人员费用的关系")]))
+        task = SearchTask(claim=self.claim, intake=self.intake)
+        result = AdaptiveRetrievalAgent(self.root, "case-search", CaseRetrievalAgent(self.root),
+                                        policy, compound=True)(task)
+        quality = self.context.load(result.review_refs[0], "retrieval-review")["steps"][-1]["quality"]
+        self.assertEqual(quality["sufficiency"]["停工损失"]["refs"], ["001/001-A"])
+        summary = search_summary(result, self.context)["last_review"]
+        self.assertEqual(summary["sufficiency"]["停工损失"]["status"], "sufficient")
+        self.assertTrue(self.context.load(quality["pool_ref"], "case-candidates")["retrieval_trace"])
+
+    def test_sparse_failure_is_visible_and_preserves_label_hits(self):
+        from unittest.mock import patch
+        with patch("claims_workflow.agent.case_retriever.slice_bm25", return_value=({}, "unavailable")):
+            result = CaseRetrievalAgent(self.root)(SearchTask(claim=self.claim, intake=self.intake))
+        self.assertTrue(result.source_refs)
+        self.assertTrue(any("BM25" in gap for gap in result.gaps))
+        report = self.context.load(result.detail_refs[0], "case-search")
+        pool = self.context.load(report["candidate_ref"], "case-candidates")
+        self.assertEqual(pool["retrieval_trace"][0]["bm25"], "unavailable")
+
     def test_explicit_reviews_survive_auto_ranking(self):
         from claims_workflow.agent.case_retriever import select_cases
         cards = [{"case_id": str(i), "issues": {"停工": [

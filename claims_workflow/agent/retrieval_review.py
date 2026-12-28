@@ -52,7 +52,15 @@ class Decision(Contract):
     difference: str = Field(default="", max_length=180)
 
 
+class Sufficiency(Contract):
+    issue: str
+    status: Literal["sufficient", "partial", "missing"]
+    reason: str = Field(min_length=4, max_length=240)
+    refs: tuple[str, ...] = Field(default=(), max_length=12)
+
+
 class Select(Contract):
+    assessments: tuple[Sufficiency, ...] = ()
     decisions: tuple[Decision, ...] = Field(default=(), max_length=6)
     finish: bool = False
     reason: str = Field(min_length=1, max_length=300)
@@ -66,6 +74,11 @@ def case_rows(report, library, pool):
                 for card in report["cases"] for issue, hits in card["issues"].items() for hit in hits}
     candidates = {(issue, card["case_id"], hit["slice_id"]): hit
                   for card in pool["cases"] for issue, hits in card["issues"].items() for hit in hits}
+    signals = {}
+    for batch in pool.get("retrieval_trace", []):
+        for issue, info in batch["issues"].items():
+            for sid, stage in info["slices"].items():
+                signals[issue, sid] = stage
     for cid in report["candidate_order"]:
         card = library.cases[cid]
         for sid, raw in card["slices"].items():
@@ -75,7 +88,12 @@ def case_rows(report, library, pool):
                 pos = order.index(cid) + 1 if cid in order else None
                 hit = candidates.get(key, selected.get(key, {}))
                 checked = "智能体核读" in hit.get("retrieval_basis", ())
+                stage = signals.get((issue, sid), {})
                 yield dict(issue=issue, ref=cid+"/"+sid, case_rank=pos, title=raw["keywords"],
+                           bm25_rank=stage.get("bm25_rank"), signals=stage,
+                           stage=("excluded" if [cid, issue, sid] in report.get("excluded_slices", []) else
+                                  "delivered" if key in selected else "selection_limit" if hit else
+                                  stage.get("stage", "directory_only")),
                            responsibility=raw["responsibility"], score=None if checked and not hit.get("score") else hit.get("score"),
                            terms=hit.get("matched_terms", []), adverse=bool(hit.get("adverse_clues")),
                            review="exclude" if [cid, issue, sid] in report.get("excluded_slices", [])
@@ -119,11 +137,13 @@ class Review:
         self.read = {}
         self.reviewed = set()
         self.expected = {}
+        self.assessments = {}
         self.seen = set()
         self.searches = 2
         self.focus = self.target
         self.supplementary = {self.target} if task.follow_up else set()
         self.refresh(initial)
+        self.initial_delivery = {k: row["delivered"] for k, row in self.rows.items() if row["delivered"]}
         if self.cases:
             self.seen.update((i, "".join(q.split()).casefold()) for i, q in self.report["issue_queries"].items())
         if task.follow_up:
@@ -147,6 +167,7 @@ class Review:
             rows = list(clause_rows(report, pool))
             for i in report["issues"]:
                 self.seen.update((i["issue"], "".join(q.split()).casefold()) for q in i["queries"])
+        self.pool_ref = report.get("candidate_ref")
         self.report, self.current, self.issues = report, result, issues
         self.rows = {(row["issue"], row["ref"]): row for row in rows}
         self.coverage = audit(rows, issues)
@@ -154,12 +175,26 @@ class Review:
     def page(self, issue, offset=0, limit=10):
         rows = [r for (i, _), r in self.rows.items() if i == issue and r["review"] != "exclude"]
         if self.cases:
-            rows.sort(key=lambda r: (not r["delivered"], r["case_rank"] or 999, -(r["score"] or 0)))
+            rows.sort(key=lambda r: (not r["delivered"], r["bm25_rank"] or 10**9,
+                                     r["case_rank"] or 999, -(r["score"] or 0)))
         else:
             # Surface follow-up hits before high-ranked but unrelated prior hits.
             query = self.latest_query(issue) if issue in self.supplementary else ""
-            rows.sort(key=lambda r: (r["ranks"].get(query, {}).get("final", 999), r["pool_rank"]))
-        keys = ("ref", "title", "part", "number", "case_rank", "pool_rank", "score", "delivered", "review")
+            def rank(row):
+                # Surface cross-channel agreement before the rule filter, even if reranking demoted it.
+                ranks = row["ranks"]
+                best = min((r.get("fused", 999) for r in ranks.values()), default=999)
+                return (ranks.get(query, {}).get("final", 999), best, row["pool_rank"])
+            rows.sort(key=rank)
+            if not query:
+                # One representative per loss stage on the first page. Do not change delivery scores.
+                heads = {}
+                for row in rows:
+                    heads.setdefault(row["stage"], row)
+                first = sorted(heads.values(), key=lambda r: not r["delivered"])
+                rows = first + [r for r in rows if r is not heads[r["stage"]]]
+        keys = ("ref", "title", "part", "number", "case_rank", "pool_rank", "score", "delivered", "review",
+                "bm25_rank", "stage")
         return DirectoryPage(issue=issue, items=[{k: r[k] for k in keys if k in r}
                                                 for r in rows[offset:offset+limit]],
                              next_offset=offset+limit if offset+limit < len(rows) else None).model_dump()
@@ -221,12 +256,46 @@ class Review:
         if self.mismatches():
             self.refresh(previous)
             raise ValueError("补查改变了已核读决定，已保留原结果。请先明确调整决定。")
+        self.assessments.pop(action.issue, None)
         self.focus = action.issue
         self.supplementary.add(action.issue)
 
     def mismatches(self):
         return [key for key, role in self.expected.items()
                 if self.rows.get(key, {}).get("delivered") != role]
+
+    def assess(self, assessment):
+        issue = assessment.issue
+        if issue not in self.issues or len(assessment.reason.strip()) < 4:
+            raise ValueError("争点不存在或缺少具体判断理由")
+        refs = set(assessment.refs)
+        checked = {ref: row for (i, ref), row in self.rows.items()
+                   if i == issue and (i, ref) in self.reviewed and row["delivered"]}
+        if refs - checked.keys():
+            raise ValueError("只能引用本争点已核读、已确认且仍交付的材料")
+        if assessment.status == "sufficient":
+            required = "recommended" if self.cases else "direct"
+            if not any(checked[r]["delivered"] == required for r in refs):
+                raise ValueError("充分判断须有已核读的可比切块或直接条款")
+        if assessment.status == "missing" and checked:
+            raise ValueError("已有确认交付，请说明部分支持的边界或先排除该项")
+        self.assessments[issue] = assessment.model_dump(mode="json", exclude={"issue"})
+
+    def sufficiency(self):
+        result = {}
+        for issue in self.issues:
+            if issue in self.assessments:
+                result[issue] = self.assessments[issue]
+                continue
+            checked = [ref for i, ref in self.reviewed if i == issue and self.rows.get((i, ref), {}).get("delivered")]
+            if checked:
+                status, reason = "unassessed", "已有核读材料，尚未判断是否足够"
+            elif self.coverage["coverage"][issue]["selected"]:
+                status, reason = "unchecked", "只有自动交付候选，尚未确认可用性"
+            else:
+                status, reason = "missing", "本次无已交付依据，不代表库中不存在"
+            result[issue] = {"status": status, "reason": reason, "refs": sorted(checked)}
+        return result
 
     def select(self, action):
         valid, errors = {}, []
@@ -273,6 +342,18 @@ class Review:
                 return [f"选择冲突，已回滚本批，请调整 {lost}"]
             self.expected.update(expected)
             self.reviewed.update(valid)
+            for issue, _ in valid:
+                self.assessments.pop(issue, None)
+        seen = set()
+        for assessment in action.assessments:
+            try:
+                if assessment.issue in seen:
+                    raise ValueError("同一批次不应重复判断")
+                seen.add(assessment.issue)
+                self.assess(assessment)
+            except ValueError as exc:
+                errors.append(f"{assessment.issue}：{exc}")
+                self.assessments.pop(assessment.issue, None)
         if action.finish and any(r["review"] != "exclude" for r in self.rows.values()) and not self.reviewed:
             errors.append("请核读关键候选，并至少提交一项有原文依据的复核决定。")
         return errors
@@ -295,6 +376,7 @@ class Review:
             active = [self.focus] if self.focus in self.issues else self.issues
             view = {"statement": self.task.claim.statement, "replies": [r.answer.text for r in self.task.replies],
                     "target": self.target, "goal": self.task.follow_up, "coverage": self.coverage["coverage"],
+                    "sufficiency": {k: v["status"] for k, v in self.sufficiency().items()},
                     "pages": [self.page(i, limit=10 if len(active)==1 else 3) for i in active
                               if not (isinstance(feedback, dict) and feedback.get("issue") == i and "items" in feedback)],
                     "history": history, "feedback": feedback, "remaining_turns": budget-turn,
@@ -332,7 +414,7 @@ class Review:
                     errors = []
                 else:
                     errors = self.select(action)
-                    gaps = action.gaps
+                    gaps = tuple(dict.fromkeys((*gaps, *action.gaps)))
                     if action.finish and not action.decisions and errors:
                         empty_finishes += 1
                 after = {k for k,v in self.rows.items() if v["delivered"]}
@@ -368,5 +450,16 @@ class Review:
             if self.coverage["coverage"][i]["selected"] and i not in checked]
         if self.rows and not self.reviewed:
             gaps = (*gaps, "本轮未完成任何有原文依据的复核，保留初检候选。")
+        self.coverage["displaced"] = [
+            {"issue": i, "ref": ref, "original_role": role,
+             "title": self.rows.get((i, ref), {}).get("title"),
+             "stage": self.rows.get((i, ref), {}).get("stage", "out_of_pool")}
+            for (i, ref), role in self.initial_delivery.items()
+            if not self.rows.get((i, ref), {}).get("delivered")]
+        self.coverage["pool_ref"] = self.pool_ref
+        self.coverage["sufficiency"] = self.sufficiency()
+        for issue, item in self.coverage["sufficiency"].items():
+            if item["status"] != "sufficient":
+                gaps = (*gaps, f"争点「{issue}」材料未充分确认：{item['reason']}")
         steps.append({"quality": self.coverage})
         return self.agent.finish(self.context, [self.current], steps, trace, gap, review_gaps=gaps)

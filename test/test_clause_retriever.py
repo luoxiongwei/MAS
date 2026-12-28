@@ -124,6 +124,38 @@ class ClauseRetrieverTests(unittest.TestCase):
         self.assertEqual(sparse.texts, ["停 工", "通 知"])
         self.assertEqual(rows, [["event", "event_secondary"], ["obligation"]])
 
+    def test_rule_rejected_clause_requires_review_and_cannot_prove_sufficiency_as_support(self):
+        from unittest.mock import patch
+        from claims_workflow.agent.retrieval_review import Review, Select, Inspect
+        from claims_workflow.agent.adaptive_retrieval import AdaptiveRetrievalAgent
+
+        child = next(item["id"] for item in self.pack["children"] if item["number"] == "12.1")
+        agent = ClauseRetrievalAgent(self.root, lambda task, manifest, queries: [[child] for _ in queries])
+        task = self.task()
+        with patch.object(agent, "locate_evidence", return_value=([], [])):
+            result = agent(task)
+        self.assertFalse(result.source_refs)
+        wrapper = AdaptiveRetrievalAgent(self.root, "clause-search", agent, None, compound=True)
+        review = Review(wrapper, task, result, self.context)
+        issue = review.issues[0]
+        row = review.page(issue)["items"][0]
+        self.assertEqual(row["stage"], "no_rule_support")
+        ref = row["ref"]
+        check = dict(issue=issue, refs=[ref], status="sufficient", reason="已核对付款条件")
+        def select(**kw):
+            return review.select(Select.model_validate_json(json.dumps({"reason": "复核", **kw})))
+        self.assertTrue(select(assessments=[check]))
+        text = review.inspect(Inspect(issue=issue, refs=(ref,)))[0]["text"]
+        decision = dict(issue=issue, ref=ref, quote=text[:12], role="supporting", reason="只提供范围线索")
+        self.assertTrue(select(decisions=[decision], assessments=[check]))
+        self.assertEqual(review.rows[issue, ref]["delivered"], "supporting")
+        self.assertEqual(review.sufficiency()[issue]["status"], "unassessed")
+        self.assertFalse(select(assessments=[dict(check, status="partial", reason="尚缺支付前提")]))
+        self.assertEqual(review.sufficiency()[issue]["status"], "partial")
+        self.assertFalse(select(decisions=[dict(decision, role="exclude")]))
+        self.assertEqual(review.sufficiency()[issue]["status"], "missing")
+        self.assertTrue(select(assessments=[check]))
+
     def test_compound_inspection_guard_and_audit(self):
         from claims_workflow.agent.adaptive_retrieval import AdaptiveRetrievalAgent
         from claims_workflow.agent.frontend_react import ToolCall

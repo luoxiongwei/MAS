@@ -40,11 +40,15 @@ REVIEW_COMMON = """
 优先解决 target 对应的 goal。缺材料时用自然语言描述对象和缺失条件补查，不猜条号。coverage 是数量，排名和匹配分也无法证明适用性。
 pages 是候选目录首页，按 issue 和 next_offset 翻页。批读同争点多项。引用只能从已读正文逐字选取。
 根据对象、主体、触发条件、阶段和反面证据说明取舍。未知事实不能当作不匹配。关注实际交付 delivered 和 feedback 中的变化。
+先看 sufficiency 中未核读与缺材料的争点。若目录已有相关材料就先读，缺事实交分析端，不能把用户没说过的事当作已发生。
+用 select 的 assessments 逐争点评估，允许和 decisions 同批提交。issue 用目录原名。sufficient 需 refs 列出本争点已核读确认并交付的直接条款或可比切块，reason 说明所需前提和材料实际支持什么。partial 说明缺失的条件或反证，missing 解释本次为何未找到依据。只判断材料是否够分析，不预判胜负。未评估项将保留缺口，不为通过检查凑引文。
 选择工具可一次提交多项。有候选时必须至少核读一项并提交逐字引文与判断，即使维持原选择也要明确提交。优先核验主体相反、条件冲突、直接依据不足或可能改变结论的争点。未经核读的初检项只能称为候选。结束时 finish=true，reason 说明目标实际解决情况，gaps 列出无法弥补的缺口。发现错误只修正失败项。
 """
 COMPOUND_CLAUSE = """你是承包侧工程索赔合同检索智能体。目标是交付适用于争点的具体合同正文。
 用 inspect_clauses 查阅已选及落选候选，search_clauses 补查，select_clauses 批量选择。role 可为 direct、supporting、adverse 或 exclude。
+stage 为 no_rule_support 表示曾被规则过滤，issue_limit 或 matter_limit 表示配额落选。遇到直接依据不足，检查高排名的落选正文；空白、仅有标题、主体不符不能证明权利，必要时作为限制性线索并说明缺口。
 例如索赔通知争点应优先核对通知对象及期限，可将已读的支持条款提升为直接依据，排除仅涉及其他给付期限的条款。反向限制标 adverse。不得以模型判断伪造关键词命中。""" + REVIEW_COMMON
 COMPOUND_CASE = """你是工程索赔案例检索智能体。目标是交付完整人工切片及可比争点指引。
 用 inspect_cases 批量核读事件，按需展开 切块 summary、warning、related_laws 或案例 overview、case_summary、insights，search_cases 补查，select_cases 用 include 或 exclude 更新指引。
+bm25_rank 是切块在全库的稀疏排名，仍只读候选案内切块。stage 为 rule_rejected 的高排名切块可能因词面差异漏选，也可能是同词异义。对照事件确认后才决定是否纳入。
 case_rank 为当前争点独立排名，缺失不代表无关。quote 来自 event。reason 写可比点，difference 写关键差异或尚未知条件。例如类案已验收而本案未验，说明对照价值，切勿照搬结论。""" + REVIEW_COMMON

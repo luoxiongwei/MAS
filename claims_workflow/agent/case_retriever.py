@@ -232,7 +232,40 @@ class CaseSearchReport(Contract):
     gaps: tuple[str, ...]
 
 
-def build_case_tools(library: CaseLibrary, model_dir: Path) -> ToolRegistry:
+def slice_bm25(library, queries):
+    """One sparse pass per batch, independent of dense model availability."""
+    if "slice" not in library.index.get("levels", ()):
+        return {}, "not_indexed"
+    path = library.folder / "qdrant"
+    try:
+        from qdrant_client import QdrantClient
+        from claims_workflow.tools.frontend_backends import QdrantIndexer
+        if not path.is_dir():
+            raise OSError("missing index")
+        task = SearchTask(claim=library.claim, intake=IntakeResult(search_terms=tuple(queries)))
+        with _INDEX_LOCK, closing(QdrantClient(path=str(path))) as client:
+            engine = QdrantClauseSearch(client, None, QdrantIndexer.local_bm25())
+            orders = engine.search_keyword_postings(task, library.index, queries, level="slice",
+                                                    limit=library.index["slice_count"])
+        return {q: {sid: n for n, sid in enumerate(order, 1)}
+                for q, order in zip(queries, orders, strict=True)}, "ok"
+    except (ImportError, OSError, KeyError, RuntimeError, ValueError, ToolFailure, MemoryError):
+        return {}, "unavailable"
+
+
+def build_case_tools(library: CaseLibrary, model_dir: Path, *, trace=None) -> ToolRegistry:
+    encoder_failed = False
+
+    def get_models():
+        nonlocal encoder_failed
+        if encoder_failed:
+            raise ValueError("本轮向量编码器初始化已失败")
+        try:
+            return slice_models(model_dir, library.index["dense_model"])
+        except (ImportError, OSError, RuntimeError, ValueError, MemoryError):
+            encoder_failed = True
+            raise
+
     def get_case(case_id):
         try:
             return library.cases[case_id]
@@ -250,7 +283,7 @@ def build_case_tools(library: CaseLibrary, model_dir: Path) -> ToolRegistry:
                 raise OSError("missing index")
             with _INDEX_LOCK, closing(QdrantClient(path=str(path))) as client:
                 try:
-                    dense, sparse = slice_models(model_dir, library.index["dense_model"])
+                    dense, sparse = get_models()
                     searcher = QdrantClauseSearch(client, dense, sparse, dense_model=library.index["dense_model"])
                     limit = min(20, len(library.cases))
                     rows = searcher.search(task, library.index, [args.query], limit=limit, level="case", fusion="dense")
@@ -265,31 +298,37 @@ def build_case_tools(library: CaseLibrary, model_dir: Path) -> ToolRegistry:
             if not hits:
                 raise ValueError("empty index")
             return {"backend": "qdrant_hybrid", "case_ids": hits}
-        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ToolFailure):
+        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ToolFailure, MemoryError):
             hits = sorted(library.cases, key=lambda key: -similarity(
                 args.query, library.cases[key]["overview"] + "\n" + library.cases[key]["insights"]))
             return {"backend": "case_card_fallback", "case_ids": hits[:20]}
 
     def slice_vectors(issue, case_id):
-        """切片级稠密召回：只在本库声明了分层索引时启用，失败时静默回退到词面匹配。"""
+        """Distinguish an unavailable encoder from an empty ranking."""
         if not library.index.get("levels") or not (library.folder / "qdrant").is_dir():
-            return []
+            return [], "not_indexed"
         try:
             from qdrant_client import QdrantClient
             from onnxruntime.capi.onnxruntime_pybind11_state import Fail as OnnxFailure
 
-            dense, sparse = slice_models(model_dir, library.index["dense_model"])
+            dense, sparse = get_models()
             task = SearchTask(claim=library.claim, intake=IntakeResult(search_terms=(issue,)))
             with _INDEX_LOCK, closing(QdrantClient(path=str(library.folder / "qdrant"))) as client:
                 searcher = QdrantClauseSearch(client, dense, sparse, dense_model=library.index["dense_model"])
-                rows = searcher.search(task, library.index, [issue], limit=6, level="slice",
-                                       case_ids=(case_id,), fusion="dense", scores=True)
-            return rows[0]
-        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ToolFailure, OnnxFailure):
-            return []
+                try:
+                    rows = searcher.search(task, library.index, [issue], limit=6, level="slice",
+                                           case_ids=(case_id,), fusion="dense", scores=True)
+                except OnnxFailure:
+                    return [], "unavailable"
+            return rows[0], "ok"
+        except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, ToolFailure, MemoryError):
+            return [], "unavailable"
 
     def search_slices(_context, args: SliceSearchArgs):
         case = get_case(args.case_id)
+        audit = {}
+        if trace is not None:
+            trace[args.issue, args.case_id] = audit
         issue_words = terms(args.issue)
         if re.search(r"维修费|修理费", args.issue):
             issue_words |= terms("修复费用")
@@ -302,11 +341,19 @@ def build_case_tools(library: CaseLibrary, model_dir: Path) -> ToolRegistry:
             key = item["slice_id"]
             by_label = key in label_hits or bool(issue_words & terms("，".join(item["keywords"])))
             by_type = key in type_hits or bool(issue_words & terms(item["responsibility"]))
+            audit[key] = {"keyword": by_label, "responsibility": by_type, "dense_backend": "not_needed",
+                          "stage": "rule_rejected" if by_label or by_type else "no_label"}
             if (by_label or by_type) and (hit := qualify(args.issue, item)):
                 hit["retrieval_basis"] = ["关键词"] * by_label + ["责任类型"] * by_type
                 hits.append(hit)
         if not hits:
-            for key, score in slice_vectors(args.issue, args.case_id):
+            vectors, backend = slice_vectors(args.issue, args.case_id)
+            for row in audit.values():
+                row["dense_backend"] = backend
+            for key, score in vectors:
+                if key in audit:
+                    audit[key]["dense_score"] = float(score)
+            for key, score in vectors:
                 raw = case["slices"].get(key)
                 if raw and score >= VECTOR_STRONG and similarity(args.issue, raw["event"] + raw["summary"]) >= 0.24:
                     hit = qualify(args.issue, raw, semantic_score=score)
@@ -314,7 +361,10 @@ def build_case_tools(library: CaseLibrary, model_dir: Path) -> ToolRegistry:
                         hit["retrieval_basis"] = ["案内语义补位"]
                         hits.append(hit | {"vector_score": round(score, 4)})
                         break
-        return {"hits": sorted(hits, key=lambda item: (-item["score"], -len(item["retrieval_basis"])))[:SLICE_LIMIT]}
+        ranked = sorted(hits, key=lambda item: (-item["score"], -len(item["retrieval_basis"])))
+        for n, hit in enumerate(ranked):
+            audit[hit["slice_id"]]["stage"] = "eligible" if n < SLICE_LIMIT else "slice_limit"
+        return {"hits": ranked[:SLICE_LIMIT]}
 
     def graph_expand(_context, args: CaseArgs):
         case = get_case(args.case_id)
@@ -379,13 +429,14 @@ def select_cases(cards, issues):
     return [{**card, "issues": retained[card["case_id"]]} for card in chosen if retained[card["case_id"]]]
 
 
-def complete_case_search(context, reports, *, excluded=()):
+def complete_case_search(context, reports, *, excluded=(), retrieval_trace=None):
     """Regroup initial and supplementary results before the analysis handoff."""
     latest = reports[-1]
     issues = {}
     candidates = {}
     rankings = {}
     cards = {}
+    history = []
     excluded = {*excluded, *(tuple(entry) for report in reports for entry in report.get("excluded_slices", ()))}
     for report in reports:
         issues.update(report.get("issue_queries", {}))
@@ -398,6 +449,7 @@ def complete_case_search(context, reports, *, excluded=()):
                 stored = context.load(report["candidate_ref"], "case-candidates")
                 if stored.get("library_version") == latest["library_version"]:
                     source = stored
+                    history.extend(stored.get("retrieval_trace", []))
             except (ValueError, OSError, ToolFailure):
                 pass
         for case in source["cases"]:
@@ -436,6 +488,7 @@ def complete_case_search(context, reports, *, excluded=()):
                if not any(row["issues"].get(issue) for row in selected)]
     degraded = tuple(dict.fromkeys(gap for row in reports for gap in row["gaps"] if not gap.startswith("未找到与「")))
     pool = context.save("case-candidates", {"library_version": latest["library_version"],
+                                              "retrieval_trace": history + ([retrieval_trace] if retrieval_trace else []),
                                               "cases": list(cards.values())})
     report = CaseSearchReport.model_validate_json(json.dumps({
         **latest, "cases": selected, "issue_queries": issues, "issue_candidates": candidates, "issue_rankings": rankings,
@@ -471,7 +524,8 @@ class CaseRetrievalAgent:
             return SearchResult(status="unavailable", gaps=("指定的内置案例库不可用。",),
                                 library_version=task.case_library_version)
         context = ToolContext(task.claim, self.data_dir, matter / "artifacts")
-        tools = build_case_tools(library, self.model_dir)
+        stages = {}
+        tools = build_case_tools(library, self.model_dir, trace=stages)
 
         def call(tool, **arguments):
             return tools.invoke(tool, arguments, context)
@@ -483,7 +537,9 @@ class CaseRetrievalAgent:
         reranked = False
         rankings = {}
         statement = task.claim.statement.strip()
-        queries = list(issues.values())
+        queries = list(dict.fromkeys(issues.values()))
+        sparse, sparse_status = slice_bm25(library, queries)
+        trace = {"bm25": sparse_status, "queries": {}, "issues": {}}
         if statement and not task.follow_up:
             queries.insert(0, statement)
         for query in dict.fromkeys(queries):
@@ -496,18 +552,28 @@ class CaseRetrievalAgent:
             if order is not None:
                 shortlist = [shortlist[index] for index in order]
                 reranked = True
+            trace["queries"][query] = {"backend": result["backend"], "reranked": order is not None,
+                                       "initial": result["case_ids"][:CARD_SHORTLIST], "final": shortlist}
             rankings[query] = shortlist
 
         # Give the narrative and the combined issue ranking one vote each.
         by_issue = merge_rankings(rankings[q] for q in dict.fromkeys(issues.values()))
         shortlist = merge_rankings((rankings.get(statement, ()), by_issue))[:CASE_LIMIT]
         for issue, query in issues.items():
-            # Keep a local best match eligible even if other issues dominated fusion.
-            candidates = list(dict.fromkeys([*shortlist, *rankings[query][:1]]))
+            # A second issue-specific case may be inspected, without expanding final delivery.
+            candidates = list(dict.fromkeys([*shortlist, *rankings[query][:2]]))
+            trace["issues"][issue] = {"query": query, "admitted": candidates, "slices": {}}
             candidate_by_issue[issue] = candidates
             for key in candidates:
                 hits = call("search_slices", case_id=key, issue=query)["hits"]
-                hits = [hit for hit in hits if query == issue or qualify(issue, library.cases[key]["slices"][hit["slice_id"]])]
+                for sid, stage in stages.get((query, key), {}).items():
+                    trace["issues"][issue]["slices"][sid] = {
+                        **stage, "bm25_rank": sparse.get(query, {}).get(sid)}
+                if query != issue:
+                    for hit in hits:
+                        if not qualify(issue, library.cases[key]["slices"][hit["slice_id"]]):
+                            trace["issues"][issue]["slices"][hit["slice_id"]]["stage"] = "original_rule_rejected"
+                    hits = [h for h in hits if trace["issues"][issue]["slices"][h["slice_id"]]["stage"] == "eligible"]
                 if hits:
                     card_hits.setdefault(key, {})[issue] = hits
 
@@ -528,6 +594,13 @@ class CaseRetrievalAgent:
                     })
                 card["issues"][issue] = selected
             cards.append(card)
+        gaps = []
+        if degraded:
+            gaps.append("案例混合索引不可用，已使用案卡关键词匹配。")
+        if sparse_status == "unavailable":
+            gaps.append("案内 BM25 不可用，未取得稀疏复核排名。")
+        if any(s["dense_backend"] == "unavailable" for group in stages.values() for s in group.values()):
+            gaps.append("部分案内语义补查失败，请结合切块目录核验。")
         report = CaseSearchReport(library_version=library.version, query=task.follow_up or "按争点查询",
                                   backend="case_card_fallback" if degraded else "qdrant_hybrid",
                                   candidate_order=tuple(dict.fromkeys(key for keys in candidate_by_issue.values() for key in keys)),
@@ -536,7 +609,7 @@ class CaseRetrievalAgent:
                                   rerank_backend="bge-reranker-v2-m3-int8" if reranked else "rules",
                                   cases=tuple(CaseDetail.model_validate_json(json.dumps(card, ensure_ascii=False))
                                               for card in cards),
-                                  gaps=("案例混合索引不可用，已使用案卡关键词匹配。",) if degraded else ())
+                                  gaps=tuple(gaps))
         prior = []
         for ref in task.prior_case_detail_refs:
             try:
@@ -548,7 +621,8 @@ class CaseRetrievalAgent:
                 return SearchResult(status="unavailable", library_version=library.version,
                                     gaps=("原案例结果与补检库版本不一致，未合并补检。",))
             prior.append(previous)
-        return complete_case_search(context, [*prior, report.model_dump(mode="json", exclude_none=True)])
+        return complete_case_search(context, [*prior, report.model_dump(mode="json", exclude_none=True)],
+                                    retrieval_trace=trace)
 
     @staticmethod
     def prepare(task, context):
